@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from http import HTTPStatus
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -19,8 +20,11 @@ def create_app(db_path: Path = DB_PATH) -> FastAPI:
     repository.initialize()
     app = FastAPI(title="AI Ops Inbox")
 
-    def parse_object_body(request: Request) -> dict[str, object]:
-        payload = request.json()
+    async def parse_object_body(request: Request) -> dict[str, Any]:
+        try:
+            payload = await request.json()
+        except Exception as error:  # pragma: no cover - framework parsing
+            raise HTTPException(HTTPStatus.BAD_REQUEST.value, "Request body must be valid JSON") from error
         if not isinstance(payload, dict):
             raise HTTPException(HTTPStatus.BAD_REQUEST.value, "JSON body must be an object")
         return payload
@@ -79,8 +83,8 @@ def create_app(db_path: Path = DB_PATH) -> FastAPI:
         return {"runs": repository.list_integration_runs(item_id)}
 
     @app.post("/api/inbox")
-    def create_inbox_item(request: Request) -> JSONResponse:
-        payload = parse_object_body(request)
+    async def create_inbox_item(request: Request) -> JSONResponse:
+        payload = await parse_object_body(request)
         try:
             item = repository.create_item(payload)
         except ValueError as error:
@@ -88,8 +92,8 @@ def create_app(db_path: Path = DB_PATH) -> FastAPI:
         return JSONResponse({"item": item}, status_code=HTTPStatus.CREATED.value)
 
     @app.post("/api/inbox/{item_id}/review")
-    def review_inbox_item(item_id: int, request: Request) -> dict[str, object]:
-        payload = parse_object_body(request)
+    async def review_inbox_item(item_id: int, request: Request) -> dict[str, object]:
+        payload = await parse_object_body(request)
         try:
             item = repository.review_item(item_id, payload)
         except ValueError as error:
@@ -98,7 +102,9 @@ def create_app(db_path: Path = DB_PATH) -> FastAPI:
             raise HTTPException(HTTPStatus.NOT_FOUND.value, str(error)) from error
         return {"item": item}
 
-    app.mount("/", StaticFiles(directory=FRONTEND_DIST, html=True))
+    if FRONTEND_DIST.exists():
+        app.mount("/", StaticFiles(directory=FRONTEND_DIST, html=True), name="frontend")
+
     return app
 
 

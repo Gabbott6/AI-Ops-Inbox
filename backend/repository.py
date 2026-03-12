@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-import json
-import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+from sqlalchemy import JSON, DateTime, Float, ForeignKey, Integer, String, Text, create_engine, func, or_, select
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, selectinload, sessionmaker
 
 from .ai import classify_message
 from .integrations import available_integrations, dispatch_integration
@@ -17,6 +18,80 @@ DB_PATH = DATA_DIR / "ai_ops_inbox.sqlite3"
 STATUS_ORDER = {"awaiting_review": 0, "approved": 1, "rejected": 2}
 PRIORITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 REVIEW_SLA_HOURS = {"critical": 1.0, "high": 4.0, "medium": 12.0, "low": 24.0}
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class InboxItemModel(Base):
+    __tablename__ = "inbox_items"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    external_id: Mapped[str] = mapped_column(String(32), unique=True, nullable=False)
+    source: Mapped[str] = mapped_column(String(32), nullable=False)
+    sender_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    sender_email: Mapped[str] = mapped_column(String(255), nullable=False)
+    company: Mapped[str] = mapped_column(String(255), nullable=False)
+    subject: Mapped[str] = mapped_column(String(255), nullable=False)
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    priority: Mapped[str] = mapped_column(String(32), nullable=False)
+    category: Mapped[str] = mapped_column(String(64), nullable=False)
+    category_label: Mapped[str] = mapped_column(String(128), nullable=False)
+    ai_summary: Mapped[str] = mapped_column(Text, nullable=False)
+    ai_rationale: Mapped[str] = mapped_column(Text, nullable=False)
+    ai_recommended_action: Mapped[str] = mapped_column(Text, nullable=False)
+    confidence: Mapped[float] = mapped_column(Float, nullable=False)
+    confidence_label: Mapped[str] = mapped_column(String(64), nullable=False)
+    suggested_integration: Mapped[str] = mapped_column(String(64), nullable=False)
+    selected_integration: Mapped[str] = mapped_column(String(64), nullable=False)
+    integration_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    integration_reference: Mapped[str | None] = mapped_column(String(64))
+    reviewed_by: Mapped[str | None] = mapped_column(String(255))
+    review_notes: Mapped[str | None] = mapped_column(Text)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    audit_events: Mapped[list["AuditEventModel"]] = relationship(
+        back_populates="item",
+        cascade="all, delete-orphan",
+    )
+    integration_runs: Mapped[list["IntegrationRunModel"]] = relationship(
+        back_populates="item",
+        cascade="all, delete-orphan",
+    )
+
+
+class AuditEventModel(Base):
+    __tablename__ = "audit_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    item_id: Mapped[int] = mapped_column(ForeignKey("inbox_items.id", ondelete="CASCADE"), nullable=False)
+    actor_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    actor_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    item: Mapped[InboxItemModel] = relationship(back_populates="audit_events")
+
+
+class IntegrationRunModel(Base):
+    __tablename__ = "integration_runs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    item_id: Mapped[int] = mapped_column(ForeignKey("inbox_items.id", ondelete="CASCADE"), nullable=False)
+    system: Mapped[str] = mapped_column(String(64), nullable=False)
+    external_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    payload_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    item: Mapped[InboxItemModel] = relationship(back_populates="integration_runs")
 
 
 @dataclass(frozen=True)
@@ -134,79 +209,28 @@ SEED_REQUESTS: tuple[dict[str, Any], ...] = (
 class InboxRepository:
     def __init__(self, db_path: Path = DB_PATH) -> None:
         self.db_path = Path(db_path)
-
-    def connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.db_path)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
-        return connection
+        self.engine = create_engine(
+            f"sqlite:///{self.db_path}",
+            connect_args={"check_same_thread": False},
+            future=True,
+        )
+        self.session_factory = sessionmaker(
+            bind=self.engine,
+            autoflush=False,
+            autocommit=False,
+            expire_on_commit=False,
+            future=True,
+        )
 
     def initialize(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.connect() as connection:
-            connection.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS inbox_items (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    external_id TEXT NOT NULL UNIQUE,
-                    source TEXT NOT NULL,
-                    sender_name TEXT NOT NULL,
-                    sender_email TEXT NOT NULL,
-                    company TEXT NOT NULL,
-                    subject TEXT NOT NULL,
-                    body TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    priority TEXT NOT NULL,
-                    category TEXT NOT NULL,
-                    category_label TEXT NOT NULL,
-                    ai_summary TEXT NOT NULL,
-                    ai_rationale TEXT NOT NULL,
-                    ai_recommended_action TEXT NOT NULL,
-                    confidence REAL NOT NULL,
-                    confidence_label TEXT NOT NULL,
-                    suggested_integration TEXT NOT NULL,
-                    selected_integration TEXT NOT NULL,
-                    integration_status TEXT NOT NULL,
-                    integration_reference TEXT,
-                    reviewed_by TEXT,
-                    review_notes TEXT,
-                    received_at TEXT NOT NULL,
-                    reviewed_at TEXT,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS audit_events (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    item_id INTEGER NOT NULL,
-                    actor_type TEXT NOT NULL,
-                    actor_name TEXT NOT NULL,
-                    event_type TEXT NOT NULL,
-                    description TEXT NOT NULL,
-                    metadata_json TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    FOREIGN KEY (item_id) REFERENCES inbox_items(id) ON DELETE CASCADE
-                );
-
-                CREATE TABLE IF NOT EXISTS integration_runs (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    item_id INTEGER NOT NULL,
-                    system TEXT NOT NULL,
-                    external_id TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    payload_json TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    FOREIGN KEY (item_id) REFERENCES inbox_items(id) ON DELETE CASCADE
-                );
-                """
-            )
-            connection.commit()
+        Base.metadata.create_all(self.engine)
         self.seed_if_empty()
 
     def seed_if_empty(self) -> None:
-        with self.connect() as connection:
-            row = connection.execute("SELECT COUNT(*) AS count FROM inbox_items").fetchone()
-            if row is not None and row["count"] > 0:
+        with self.session_factory() as session:
+            count = session.scalar(select(func.count()).select_from(InboxItemModel)) or 0
+            if count > 0:
                 return
 
         for seed in SEED_REQUESTS:
@@ -238,69 +262,70 @@ class InboxRepository:
             )
 
     def list_items(self, status: str | None = None, search: str | None = None) -> list[dict[str, Any]]:
-        conditions: list[str] = []
-        params: list[Any] = []
-        if status and status != "all":
-            conditions.append("status = ?")
-            params.append(status)
-        if search:
-            conditions.append("(subject LIKE ? OR sender_name LIKE ? OR sender_email LIKE ? OR ai_summary LIKE ?)")
-            needle = f"%{search}%"
-            params.extend([needle, needle, needle, needle])
+        with self.session_factory() as session:
+            query = select(InboxItemModel)
+            if status and status != "all":
+                query = query.where(InboxItemModel.status == status)
+            if search:
+                needle = f"%{normalize_text(search).lower()}%"
+                query = query.where(
+                    or_(
+                        func.lower(InboxItemModel.subject).like(needle),
+                        func.lower(InboxItemModel.sender_name).like(needle),
+                        func.lower(InboxItemModel.sender_email).like(needle),
+                        func.lower(InboxItemModel.ai_summary).like(needle),
+                    )
+                )
+            rows = list(session.scalars(query))
 
-        where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
-        order_clause = """
-            ORDER BY
-                CASE status
-                    WHEN 'awaiting_review' THEN 0
-                    WHEN 'approved' THEN 1
-                    ELSE 2
-                END,
-                CASE priority
-                    WHEN 'critical' THEN 0
-                    WHEN 'high' THEN 1
-                    WHEN 'medium' THEN 2
-                    ELSE 3
-                END,
-                datetime(received_at) DESC
-        """
-        with self.connect() as connection:
-            rows = connection.execute(f"SELECT * FROM inbox_items {where_clause} {order_clause}", params).fetchall()
-        return [serialize_item(row) for row in rows]
+        items = [serialize_item(row) for row in rows]
+        items.sort(
+            key=lambda item: (
+                STATUS_ORDER.get(item["status"], 99),
+                PRIORITY_ORDER.get(item["priority"], 99),
+                -parse_iso(item["received_at"]).timestamp(),
+            )
+        )
+        return items
 
     def get_item(self, item_id: int) -> dict[str, Any] | None:
-        with self.connect() as connection:
-            row = connection.execute("SELECT * FROM inbox_items WHERE id = ?", (item_id,)).fetchone()
-            if row is None:
+        with self.session_factory() as session:
+            query = (
+                select(InboxItemModel)
+                .where(InboxItemModel.id == item_id)
+                .options(
+                    selectinload(InboxItemModel.audit_events),
+                    selectinload(InboxItemModel.integration_runs),
+                )
+            )
+            item = session.scalars(query).first()
+            if item is None:
                 return None
-            audit_rows = connection.execute(
-                "SELECT * FROM audit_events WHERE item_id = ? ORDER BY datetime(created_at) ASC, id ASC",
-                (item_id,),
-            ).fetchall()
-            integration_rows = connection.execute(
-                "SELECT * FROM integration_runs WHERE item_id = ? ORDER BY datetime(created_at) DESC, id DESC",
-                (item_id,),
-            ).fetchall()
-        item = serialize_item(row)
-        item["audit_trail"] = [serialize_audit_event(event) for event in audit_rows]
-        item["integration_runs"] = [serialize_integration_run(run) for run in integration_rows]
-        item["workflow_steps"] = build_workflow_steps(item)
-        return item
+
+            serialized = serialize_item(item)
+            serialized["audit_trail"] = [
+                serialize_audit_event(event)
+                for event in sorted(item.audit_events, key=lambda event: (event.created_at, event.id))
+            ]
+            serialized["integration_runs"] = [
+                serialize_integration_run(run)
+                for run in sorted(item.integration_runs, key=lambda run: (run.created_at, run.id), reverse=True)
+            ]
+            serialized["workflow_steps"] = build_workflow_steps(serialized)
+            return serialized
 
     def list_audit_events(self, item_id: int) -> list[dict[str, Any]]:
-        with self.connect() as connection:
-            rows = connection.execute(
-                "SELECT * FROM audit_events WHERE item_id = ? ORDER BY datetime(created_at) ASC, id ASC",
-                (item_id,),
-            ).fetchall()
+        with self.session_factory() as session:
+            query = select(AuditEventModel).where(AuditEventModel.item_id == item_id)
+            rows = list(session.scalars(query))
+        rows.sort(key=lambda row: (row.created_at, row.id))
         return [serialize_audit_event(row) for row in rows]
 
     def list_integration_runs(self, item_id: int) -> list[dict[str, Any]]:
-        with self.connect() as connection:
-            rows = connection.execute(
-                "SELECT * FROM integration_runs WHERE item_id = ? ORDER BY datetime(created_at) DESC, id DESC",
-                (item_id,),
-            ).fetchall()
+        with self.session_factory() as session:
+            query = select(IntegrationRunModel).where(IntegrationRunModel.item_id == item_id)
+            rows = list(session.scalars(query))
+        rows.sort(key=lambda row: (row.created_at, row.id), reverse=True)
         return [serialize_integration_run(row) for row in rows]
 
     def create_item(self, payload: dict[str, Any], received_at: str | None = None) -> dict[str, Any]:
@@ -314,85 +339,54 @@ class InboxRepository:
             raise ValueError("sender_name, sender_email, company, subject, and body are required")
 
         classification = classify_message(subject, body, sender_email, company)
-        created_at = received_at or utc_now()
+        created_at = parse_iso(received_at) if received_at else utc_now()
 
-        with self.connect() as connection:
-            cursor = connection.execute(
-                """
-                INSERT INTO inbox_items (
-                    external_id,
-                    source,
-                    sender_name,
-                    sender_email,
-                    company,
-                    subject,
-                    body,
-                    status,
-                    priority,
-                    category,
-                    category_label,
-                    ai_summary,
-                    ai_rationale,
-                    ai_recommended_action,
-                    confidence,
-                    confidence_label,
-                    suggested_integration,
-                    selected_integration,
-                    integration_status,
-                    integration_reference,
-                    reviewed_by,
-                    review_notes,
-                    received_at,
-                    reviewed_at,
-                    created_at,
-                    updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    "PENDING",
-                    source,
-                    sender_name,
-                    sender_email,
-                    company,
-                    subject,
-                    body,
-                    "awaiting_review",
-                    classification["priority"],
-                    classification["category"],
-                    classification["category_label"],
-                    classification["ai_summary"],
-                    classification["ai_rationale"],
-                    classification["ai_recommended_action"],
-                    classification["confidence"],
-                    classification["confidence_label"],
-                    classification["suggested_integration"],
-                    classification["suggested_integration"],
-                    "pending" if classification["suggested_integration"] != "manual_queue" else "manual",
-                    None,
-                    None,
-                    None,
-                    created_at,
-                    None,
-                    created_at,
-                    created_at,
-                ),
+        with self.session_factory() as session:
+            item = InboxItemModel(
+                external_id="PENDING",
+                source=source,
+                sender_name=sender_name,
+                sender_email=sender_email,
+                company=company,
+                subject=subject,
+                body=body,
+                status="awaiting_review",
+                priority=str(classification["priority"]),
+                category=str(classification["category"]),
+                category_label=str(classification["category_label"]),
+                ai_summary=str(classification["ai_summary"]),
+                ai_rationale=str(classification["ai_rationale"]),
+                ai_recommended_action=str(classification["ai_recommended_action"]),
+                confidence=float(classification["confidence"]),
+                confidence_label=str(classification["confidence_label"]),
+                suggested_integration=str(classification["suggested_integration"]),
+                selected_integration=str(classification["suggested_integration"]),
+                integration_status="pending" if classification["suggested_integration"] != "manual_queue" else "manual",
+                integration_reference=None,
+                reviewed_by=None,
+                review_notes=None,
+                received_at=created_at,
+                reviewed_at=None,
+                created_at=created_at,
+                updated_at=created_at,
             )
-            item_id = int(cursor.lastrowid)
-            external_id = format_external_id(item_id)
-            connection.execute("UPDATE inbox_items SET external_id = ? WHERE id = ?", (external_id, item_id))
+            session.add(item)
+            session.flush()
+
+            item.external_id = format_external_id(item.id)
             self._record_audit(
-                connection,
-                item_id,
+                session,
+                item.id,
                 actor_type="system",
                 actor_name="inbox-ingest",
                 event_type="message_received",
                 description="Inbound request captured in the AI ops inbox.",
-                metadata={"source": source, "external_id": external_id},
+                metadata={"source": source, "external_id": item.external_id},
                 created_at=created_at,
             )
             self._record_audit(
-                connection,
-                item_id,
+                session,
+                item.id,
                 actor_type="ai",
                 actor_name="ops-triager-v1",
                 event_type="ai_classified",
@@ -402,19 +396,21 @@ class InboxRepository:
                     "confidence": classification["confidence"],
                     "suggested_integration": classification["suggested_integration"],
                 },
-                created_at=offset_iso(created_at, minutes=1),
+                created_at=offset_datetime(created_at, minutes=1),
             )
             self._record_audit(
-                connection,
-                item_id,
+                session,
+                item.id,
                 actor_type="system",
                 actor_name="review-queue",
                 event_type="review_requested",
                 description="Item queued for human review and approval.",
                 metadata={"status": "awaiting_review"},
-                created_at=offset_iso(created_at, minutes=2),
+                created_at=offset_datetime(created_at, minutes=2),
             )
-            connection.commit()
+            session.commit()
+            item_id = item.id
+
         created = self.get_item(item_id)
         if created is None:
             raise RuntimeError("Failed to create inbox item")
@@ -428,106 +424,94 @@ class InboxRepository:
         allow_repeat: bool = False,
     ) -> dict[str, Any]:
         decision = parse_review(payload)
-        timestamp = reviewed_at or utc_now()
+        timestamp = parse_iso(reviewed_at) if reviewed_at else utc_now()
+        valid_integrations = stub_keys() | {"manual_queue"}
 
-        with self.connect() as connection:
-            current = connection.execute("SELECT * FROM inbox_items WHERE id = ?", (item_id,)).fetchone()
-            if current is None:
+        with self.session_factory() as session:
+            query = select(InboxItemModel).where(InboxItemModel.id == item_id)
+            item = session.scalars(query).first()
+            if item is None:
                 raise LookupError("Inbox item not found")
-            current_item = serialize_item(current)
-            if current_item["status"] != "awaiting_review" and not allow_repeat:
+            if item.status != "awaiting_review" and not allow_repeat:
                 raise ValueError("Item has already been reviewed")
 
-            next_status = "approved" if decision.decision == "approve" else "rejected"
-            integration_status = current_item["integration_status"]
-            integration_reference = current_item["integration_reference"]
-            selected_integration = decision.integration_target or current_item["selected_integration"]
+            selected_integration = decision.integration_target or item.selected_integration
+            if selected_integration not in valid_integrations:
+                raise ValueError(f"Unsupported integration target: {selected_integration}")
 
-            connection.execute(
-                """
-                UPDATE inbox_items
-                SET status = ?, selected_integration = ?, reviewed_by = ?, review_notes = ?, reviewed_at = ?, updated_at = ?, integration_status = ?, integration_reference = ?
-                WHERE id = ?
-                """,
-                (
-                    next_status,
-                    selected_integration,
-                    decision.reviewer_name,
-                    decision.review_notes,
-                    timestamp,
-                    timestamp,
-                    "completed" if decision.decision == "approve" and selected_integration in stub_keys() else ("skipped" if decision.decision == "reject" else integration_status),
-                    integration_reference,
-                    item_id,
-                ),
-            )
+            next_status = "approved" if decision.decision == "approve" else "rejected"
+            item.status = next_status
+            item.selected_integration = selected_integration
+            item.reviewed_by = decision.reviewer_name
+            item.review_notes = decision.review_notes
+            item.reviewed_at = timestamp
+            item.updated_at = timestamp
+            if decision.decision == "approve" and selected_integration in stub_keys():
+                item.integration_status = "completed"
+            elif decision.decision == "reject":
+                item.integration_status = "skipped"
+
             self._record_audit(
-                connection,
-                item_id,
+                session,
+                item.id,
                 actor_type="human",
                 actor_name=decision.reviewer_name,
                 event_type="review_completed",
                 description="Reviewer approved the request." if decision.decision == "approve" else "Reviewer rejected the request.",
-                metadata={"decision": decision.decision, "notes": decision.review_notes, "selected_integration": selected_integration},
+                metadata={
+                    "decision": decision.decision,
+                    "notes": decision.review_notes,
+                    "selected_integration": selected_integration,
+                },
                 created_at=timestamp,
             )
 
             if decision.decision == "approve" and selected_integration in stub_keys():
                 approved_item = {
-                    **current_item,
+                    **serialize_item(item),
                     "status": next_status,
                     "selected_integration": selected_integration,
                     "reviewed_by": decision.reviewer_name,
                     "review_notes": decision.review_notes,
-                    "reviewed_at": timestamp,
-                    "updated_at": timestamp,
+                    "reviewed_at": to_iso(timestamp),
+                    "updated_at": to_iso(timestamp),
                 }
-                run_payload = dispatch_integration(approved_item, selected_integration, timestamp)
-                connection.execute(
-                    """
-                    INSERT INTO integration_runs (item_id, system, external_id, status, payload_json, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        item_id,
-                        run_payload["system"],
-                        run_payload["external_id"],
-                        run_payload["status"],
-                        json.dumps(run_payload, separators=(",", ":"), sort_keys=True),
-                        timestamp,
-                    ),
-                )
-                connection.execute(
-                    """
-                    UPDATE inbox_items
-                    SET integration_status = ?, integration_reference = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (run_payload["status"], run_payload["external_id"], timestamp, item_id),
+                run_payload = dispatch_integration(approved_item, selected_integration, to_iso(timestamp))
+                item.integration_status = str(run_payload["status"])
+                item.integration_reference = str(run_payload["external_id"])
+                session.add(
+                    IntegrationRunModel(
+                        item_id=item.id,
+                        system=str(run_payload["system"]),
+                        external_id=str(run_payload["external_id"]),
+                        status=str(run_payload["status"]),
+                        payload_json=run_payload,
+                        created_at=timestamp,
+                    )
                 )
                 self._record_audit(
-                    connection,
-                    item_id,
+                    session,
+                    item.id,
                     actor_type="integration",
                     actor_name=selected_integration,
                     event_type="integration_dispatched",
                     description=f"{selected_integration.replace('_', ' ').title()} stub executed and returned {run_payload['external_id']}.",
                     metadata=run_payload,
-                    created_at=offset_iso(timestamp, minutes=1),
+                    created_at=offset_datetime(timestamp, minutes=1),
                 )
             elif decision.decision == "approve":
                 self._record_audit(
-                    connection,
-                    item_id,
+                    session,
+                    item.id,
                     actor_type="system",
                     actor_name="manual-followup",
                     event_type="manual_followup",
                     description="Approval recorded without an external automation stub.",
                     metadata={"selected_integration": selected_integration},
-                    created_at=offset_iso(timestamp, minutes=1),
+                    created_at=offset_datetime(timestamp, minutes=1),
                 )
 
-            connection.commit()
+            session.commit()
 
         reviewed = self.get_item(item_id)
         if reviewed is None:
@@ -545,99 +529,103 @@ class InboxRepository:
         }
 
     def metrics(self) -> dict[str, Any]:
-        with self.connect() as connection:
-            totals = connection.execute(
-                """
-                SELECT
-                    COUNT(*) AS total,
-                    SUM(CASE WHEN status = 'awaiting_review' THEN 1 ELSE 0 END) AS awaiting_review,
-                    SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END) AS approved,
-                    SUM(CASE WHEN status = 'rejected' THEN 1 ELSE 0 END) AS rejected,
-                    AVG(confidence) AS average_confidence,
-                    AVG(CASE WHEN reviewed_at IS NOT NULL THEN (julianday(reviewed_at) - julianday(received_at)) * 24 END) AS average_review_hours
-                FROM inbox_items
-                """
-            ).fetchone()
-            category_rows = connection.execute(
-                "SELECT category_label, COUNT(*) AS count FROM inbox_items GROUP BY category_label ORDER BY count DESC, category_label ASC"
-            ).fetchall()
-            confidence_rows = connection.execute(
-                """
-                SELECT
-                    SUM(CASE WHEN confidence >= 0.9 THEN 1 ELSE 0 END) AS high,
-                    SUM(CASE WHEN confidence >= 0.78 AND confidence < 0.9 THEN 1 ELSE 0 END) AS moderate,
-                    SUM(CASE WHEN confidence < 0.78 THEN 1 ELSE 0 END) AS review_needed
-                FROM inbox_items
-                """
-            ).fetchone()
-            integration_rows = connection.execute(
-                """
-                SELECT system, COUNT(*) AS count, MAX(created_at) AS last_run_at
-                FROM integration_runs
-                GROUP BY system
-                ORDER BY count DESC, system ASC
-                """
-            ).fetchall()
-            recent_rows = connection.execute(
-                """
-                SELECT external_id, subject, status, reviewed_by, reviewed_at, selected_integration
-                FROM inbox_items
-                WHERE reviewed_at IS NOT NULL
-                ORDER BY datetime(reviewed_at) DESC
-                LIMIT 6
-                """
-            ).fetchall()
+        items = self.list_items()
+        with self.session_factory() as session:
+            integration_runs = list(session.scalars(select(IntegrationRunModel)))
 
-        total_items = int(totals["total"] or 0)
-        average_confidence = float(totals["average_confidence"] or 0.0)
-        automation_total = sum(int(row["count"]) for row in integration_rows)
-        total_reviewed = int(totals["approved"] or 0) + int(totals["rejected"] or 0)
-        approval_rate = round((int(totals["approved"] or 0) / total_reviewed) * 100) if total_reviewed else 0
-        automation_rate = round((automation_total / int(totals["approved"] or 0)) * 100) if int(totals["approved"] or 0) else 0
+        total_items = len(items)
+        status_counts = {
+            "awaiting_review": sum(1 for item in items if item["status"] == "awaiting_review"),
+            "approved": sum(1 for item in items if item["status"] == "approved"),
+            "rejected": sum(1 for item in items if item["status"] == "rejected"),
+        }
+        reviewed_items = [item for item in items if item["reviewed_at"]]
+        average_confidence = (
+            sum(float(item["confidence"]) for item in items) / total_items if total_items else 0.0
+        )
+        average_review_hours = (
+            round(
+                sum(float(item["review_turnaround_hours"] or 0.0) for item in reviewed_items) / len(reviewed_items),
+                1,
+            )
+            if reviewed_items
+            else 0.0
+        )
+
+        category_counts_map: dict[str, int] = {}
+        for item in items:
+            category_counts_map[item["category_label"]] = category_counts_map.get(item["category_label"], 0) + 1
+        category_counts = [
+            {"label": label, "count": count}
+            for label, count in sorted(category_counts_map.items(), key=lambda pair: (-pair[1], pair[0]))
+        ]
+
+        confidence_bands = [
+            {"label": "High confidence", "count": sum(1 for item in items if item["confidence"] >= 0.9)},
+            {
+                "label": "Moderate confidence",
+                "count": sum(1 for item in items if 0.78 <= item["confidence"] < 0.9),
+            },
+            {"label": "Needs review", "count": sum(1 for item in items if item["confidence"] < 0.78)},
+        ]
+
+        integration_activity_map: dict[str, dict[str, Any]] = {}
+        for run in integration_runs:
+            existing = integration_activity_map.get(run.system)
+            if existing is None:
+                integration_activity_map[run.system] = {
+                    "system": run.system,
+                    "count": 1,
+                    "last_run_at": to_iso(run.created_at),
+                }
+            else:
+                existing["count"] += 1
+                if run.created_at > parse_iso(existing["last_run_at"]):
+                    existing["last_run_at"] = to_iso(run.created_at)
+        integration_activity = sorted(
+            integration_activity_map.values(),
+            key=lambda row: (-int(row["count"]), str(row["system"])),
+        )
+
+        recent_reviews = [
+            {
+                "external_id": item["external_id"],
+                "subject": item["subject"],
+                "status": item["status"],
+                "reviewed_by": item["reviewed_by"],
+                "reviewed_at": item["reviewed_at"],
+                "selected_integration": item["selected_integration"],
+            }
+            for item in sorted(
+                reviewed_items,
+                key=lambda row: parse_iso(str(row["reviewed_at"])),
+                reverse=True,
+            )[:6]
+        ]
+
+        automation_total = len(integration_runs)
+        total_reviewed = status_counts["approved"] + status_counts["rejected"]
+        approval_rate = round((status_counts["approved"] / total_reviewed) * 100) if total_reviewed else 0
+        automation_rate = (
+            round((automation_total / status_counts["approved"]) * 100) if status_counts["approved"] else 0
+        )
         review_queue = self.review_queue()
+
         return {
             "kpis": [
                 {"label": "Inbox volume", "value": total_items, "tone": "neutral"},
-                {"label": "Awaiting review", "value": int(totals["awaiting_review"] or 0), "tone": "warning"},
-                {"label": "Approved", "value": int(totals["approved"] or 0), "tone": "success"},
-                {"label": "Rejected", "value": int(totals["rejected"] or 0), "tone": "danger"},
+                {"label": "Awaiting review", "value": status_counts["awaiting_review"], "tone": "warning"},
+                {"label": "Approved", "value": status_counts["approved"], "tone": "success"},
+                {"label": "Rejected", "value": status_counts["rejected"], "tone": "danger"},
                 {"label": "Automations run", "value": automation_total, "tone": "accent"},
                 {"label": "Average confidence", "value": f"{round(average_confidence * 100)}%", "tone": "neutral"},
             ],
-            "status_counts": {
-                "awaiting_review": int(totals["awaiting_review"] or 0),
-                "approved": int(totals["approved"] or 0),
-                "rejected": int(totals["rejected"] or 0),
-            },
-            "category_counts": [
-                {"label": row["category_label"], "count": int(row["count"])}
-                for row in category_rows
-            ],
-            "confidence_bands": [
-                {"label": "High confidence", "count": int(confidence_rows["high"] or 0)},
-                {"label": "Moderate confidence", "count": int(confidence_rows["moderate"] or 0)},
-                {"label": "Needs review", "count": int(confidence_rows["review_needed"] or 0)},
-            ],
-            "average_review_hours": round(float(totals["average_review_hours"] or 0.0), 1),
-            "integration_activity": [
-                {
-                    "system": row["system"],
-                    "count": int(row["count"]),
-                    "last_run_at": row["last_run_at"],
-                }
-                for row in integration_rows
-            ],
-            "recent_reviews": [
-                {
-                    "external_id": row["external_id"],
-                    "subject": row["subject"],
-                    "status": row["status"],
-                    "reviewed_by": row["reviewed_by"],
-                    "reviewed_at": row["reviewed_at"],
-                    "selected_integration": row["selected_integration"],
-                }
-                for row in recent_rows
-            ],
+            "status_counts": status_counts,
+            "category_counts": category_counts,
+            "confidence_bands": confidence_bands,
+            "average_review_hours": average_review_hours,
+            "integration_activity": integration_activity,
+            "recent_reviews": recent_reviews,
             "approval_rate": approval_rate,
             "automation_rate": automation_rate,
             "review_queue": {
@@ -649,51 +637,38 @@ class InboxRepository:
 
     def integration_catalog(self) -> dict[str, Any]:
         catalog = available_integrations()
-        with self.connect() as connection:
-            counts = {
-                row["system"]: {
-                    "count": int(row["count"]),
-                    "last_run_at": row["last_run_at"],
-                }
-                for row in connection.execute(
-                    "SELECT system, COUNT(*) AS count, MAX(created_at) AS last_run_at FROM integration_runs GROUP BY system"
-                ).fetchall()
-            }
-            recent_runs = connection.execute(
-                """
-                SELECT
-                    integration_runs.system,
-                    integration_runs.external_id AS integration_external_id,
-                    integration_runs.status,
-                    integration_runs.created_at,
-                    inbox_items.external_id AS item_external_id,
-                    inbox_items.subject
-                FROM integration_runs
-                JOIN inbox_items ON inbox_items.id = integration_runs.item_id
-                ORDER BY datetime(integration_runs.created_at) DESC, integration_runs.id DESC
-                LIMIT 6
-                """
-            ).fetchall()
+        with self.session_factory() as session:
+            query = select(IntegrationRunModel).options(selectinload(IntegrationRunModel.item))
+            runs = list(session.scalars(query))
+
+        counts: dict[str, dict[str, Any]] = {}
+        for run in runs:
+            summary = counts.setdefault(run.system, {"count": 0, "last_run_at": None})
+            summary["count"] += 1
+            if summary["last_run_at"] is None or run.created_at > parse_iso(summary["last_run_at"]):
+                summary["last_run_at"] = to_iso(run.created_at)
 
         systems = []
         for integration in catalog:
             summary = counts.get(integration["key"], {"count": 0, "last_run_at": None})
             systems.append({**integration, **summary})
 
-        return {
-            "systems": systems,
-            "recent_runs": [
+        recent_runs = []
+        for run in sorted(runs, key=lambda row: (row.created_at, row.id), reverse=True)[:6]:
+            item_external_id = run.item.external_id if run.item else None
+            subject = run.item.subject if run.item else None
+            recent_runs.append(
                 {
-                    "system": row["system"],
-                    "external_id": row["integration_external_id"],
-                    "status": row["status"],
-                    "subject": row["subject"],
-                    "item_external_id": row["item_external_id"],
-                    "created_at": row["created_at"],
+                    "system": run.system,
+                    "external_id": run.external_id,
+                    "status": run.status,
+                    "subject": subject,
+                    "item_external_id": item_external_id,
+                    "created_at": to_iso(run.created_at),
                 }
-                for row in recent_runs
-            ],
-        }
+            )
+
+        return {"systems": systems, "recent_runs": recent_runs}
 
     def workflow_overview(self) -> dict[str, Any]:
         spotlight = self.workflow_story()
@@ -713,10 +688,9 @@ class InboxRepository:
         oldest_wait_hours = round(max((item["age_hours"] for item in pending), default=0.0), 1)
         critical_count = sum(1 for item in pending if item["priority"] == "critical")
         at_risk_count = sum(1 for item in pending if item["sla_status"] in {"at_risk", "breached"})
-        average_confidence_percent = round(
-            sum(item["confidence_percent"] for item in pending) / len(pending),
-            1,
-        ) if pending else 0.0
+        average_confidence_percent = (
+            round(sum(item["confidence_percent"] for item in pending) / len(pending), 1) if pending else 0.0
+        )
         return {
             "pending_count": len(pending),
             "critical_count": critical_count,
@@ -727,18 +701,19 @@ class InboxRepository:
         }
 
     def workflow_story(self) -> dict[str, Any]:
-        with self.connect() as connection:
-            row = connection.execute(
-                """
-                SELECT id
-                FROM inbox_items
-                WHERE status = 'approved' AND integration_reference IS NOT NULL
-                ORDER BY datetime(reviewed_at) DESC, id DESC
-                LIMIT 1
-                """
-            ).fetchone()
+        with self.session_factory() as session:
+            query = (
+                select(InboxItemModel)
+                .where(
+                    InboxItemModel.status == "approved",
+                    InboxItemModel.integration_reference.is_not(None),
+                )
+                .order_by(InboxItemModel.reviewed_at.desc(), InboxItemModel.id.desc())
+                .limit(1)
+            )
+            item = session.scalars(query).first()
 
-        if row is None:
+        if item is None:
             return {
                 "title": "No completed workflow yet",
                 "item_external_id": None,
@@ -748,89 +723,85 @@ class InboxRepository:
                 "steps": [],
             }
 
-        item = self.get_item(int(row["id"]))
-        if item is None:
+        story = self.get_item(item.id)
+        if story is None:
             raise RuntimeError("Failed to load workflow story item")
 
         return {
-            "title": f"{item['external_id']} completed end-to-end",
-            "item_external_id": item["external_id"],
-            "subject": item["subject"],
-            "status": item["status"],
-            "integration_reference": item["integration_reference"],
-            "selected_integration": item["selected_integration"],
-            "reviewed_by": item["reviewed_by"],
-            "steps": item["workflow_steps"],
+            "title": f"{story['external_id']} completed end-to-end",
+            "item_external_id": story["external_id"],
+            "subject": story["subject"],
+            "status": story["status"],
+            "integration_reference": story["integration_reference"],
+            "selected_integration": story["selected_integration"],
+            "reviewed_by": story["reviewed_by"],
+            "steps": story["workflow_steps"],
         }
 
     def _record_audit(
         self,
-        connection: sqlite3.Connection,
+        session: Session,
         item_id: int,
         actor_type: str,
         actor_name: str,
         event_type: str,
         description: str,
         metadata: dict[str, Any],
-        created_at: str,
+        created_at: datetime,
     ) -> None:
-        connection.execute(
-            """
-            INSERT INTO audit_events (item_id, actor_type, actor_name, event_type, description, metadata_json, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                item_id,
-                actor_type,
-                actor_name,
-                event_type,
-                description,
-                json.dumps(metadata, separators=(",", ":"), sort_keys=True),
-                created_at,
-            ),
+        session.add(
+            AuditEventModel(
+                item_id=item_id,
+                actor_type=actor_type,
+                actor_name=actor_name,
+                event_type=event_type,
+                description=description,
+                metadata_json=metadata,
+                created_at=created_at,
+            )
         )
 
 
-def serialize_item(row: sqlite3.Row) -> dict[str, Any]:
-    received_at = row["received_at"]
-    reviewed_at = row["reviewed_at"]
-    status = row["status"]
-    priority = row["priority"]
-    age_hours = round(elapsed_hours(received_at, reviewed_at if status != "awaiting_review" else None), 1)
-    review_turnaround_hours = round(elapsed_hours(received_at, reviewed_at), 1) if reviewed_at else None
+def serialize_item(row: InboxItemModel) -> dict[str, Any]:
+    received_at = to_iso(row.received_at)
+    reviewed_at = to_iso(row.reviewed_at) if row.reviewed_at else None
+    status = row.status
+    priority = row.priority
+    age_hours = round(elapsed_hours(row.received_at, row.reviewed_at if status != "awaiting_review" else None), 1)
+    review_turnaround_hours = round(elapsed_hours(row.received_at, row.reviewed_at), 1) if row.reviewed_at else None
     sla_target_hours = REVIEW_SLA_HOURS.get(priority, 24.0)
-    sla_status = classify_sla(status, priority, received_at, reviewed_at)
-    sla_remaining_hours = None if reviewed_at else round(max(sla_target_hours - age_hours, 0.0), 1)
+    sla_status = classify_sla(status, priority, row.received_at, row.reviewed_at)
+    sla_remaining_hours = None if row.reviewed_at else round(max(sla_target_hours - age_hours, 0.0), 1)
 
     return {
-        "id": row["id"],
-        "external_id": row["external_id"],
-        "source": row["source"],
-        "sender_name": row["sender_name"],
-        "sender_email": row["sender_email"],
-        "company": row["company"],
-        "subject": row["subject"],
-        "body": row["body"],
+        "id": row.id,
+        "external_id": row.external_id,
+        "source": row.source,
+        "sender_name": row.sender_name,
+        "sender_email": row.sender_email,
+        "company": row.company,
+        "subject": row.subject,
+        "body": row.body,
         "status": status,
         "priority": priority,
-        "category": row["category"],
-        "category_label": row["category_label"],
-        "ai_summary": row["ai_summary"],
-        "ai_rationale": row["ai_rationale"],
-        "ai_recommended_action": row["ai_recommended_action"],
-        "confidence": round(float(row["confidence"]), 2),
-        "confidence_percent": round(float(row["confidence"]) * 100),
-        "confidence_label": row["confidence_label"],
-        "suggested_integration": row["suggested_integration"],
-        "selected_integration": row["selected_integration"],
-        "integration_status": row["integration_status"],
-        "integration_reference": row["integration_reference"],
-        "reviewed_by": row["reviewed_by"],
-        "review_notes": row["review_notes"],
+        "category": row.category,
+        "category_label": row.category_label,
+        "ai_summary": row.ai_summary,
+        "ai_rationale": row.ai_rationale,
+        "ai_recommended_action": row.ai_recommended_action,
+        "confidence": round(float(row.confidence), 2),
+        "confidence_percent": round(float(row.confidence) * 100),
+        "confidence_label": row.confidence_label,
+        "suggested_integration": row.suggested_integration,
+        "selected_integration": row.selected_integration,
+        "integration_status": row.integration_status,
+        "integration_reference": row.integration_reference,
+        "reviewed_by": row.reviewed_by,
+        "review_notes": row.review_notes,
         "received_at": received_at,
         "reviewed_at": reviewed_at,
-        "created_at": row["created_at"],
-        "updated_at": row["updated_at"],
+        "created_at": to_iso(row.created_at),
+        "updated_at": to_iso(row.updated_at),
         "age_hours": age_hours,
         "review_turnaround_hours": review_turnaround_hours,
         "sla_target_hours": sla_target_hours,
@@ -838,30 +809,30 @@ def serialize_item(row: sqlite3.Row) -> dict[str, Any]:
         "sla_status": sla_status,
         "status_label": status.replace("_", " ").title(),
         "priority_label": priority.title(),
-        "workflow_stage": workflow_stage_for(status, row["integration_reference"], reviewed_at),
+        "workflow_stage": workflow_stage_for(status, row.integration_reference, reviewed_at),
     }
 
 
-def serialize_audit_event(row: sqlite3.Row) -> dict[str, Any]:
+def serialize_audit_event(row: AuditEventModel) -> dict[str, Any]:
     return {
-        "id": row["id"],
-        "actor_type": row["actor_type"],
-        "actor_name": row["actor_name"],
-        "event_type": row["event_type"],
-        "description": row["description"],
-        "metadata": json.loads(row["metadata_json"]),
-        "created_at": row["created_at"],
+        "id": row.id,
+        "actor_type": row.actor_type,
+        "actor_name": row.actor_name,
+        "event_type": row.event_type,
+        "description": row.description,
+        "metadata": row.metadata_json,
+        "created_at": to_iso(row.created_at),
     }
 
 
-def serialize_integration_run(row: sqlite3.Row) -> dict[str, Any]:
+def serialize_integration_run(row: IntegrationRunModel) -> dict[str, Any]:
     return {
-        "id": row["id"],
-        "system": row["system"],
-        "external_id": row["external_id"],
-        "status": row["status"],
-        "payload": json.loads(row["payload_json"]),
-        "created_at": row["created_at"],
+        "id": row.id,
+        "system": row.system,
+        "external_id": row.external_id,
+        "status": row.status,
+        "payload": row.payload_json,
+        "created_at": to_iso(row.created_at),
     }
 
 
@@ -902,27 +873,36 @@ def normalize_paragraph(value: Any) -> str:
     return "\n".join(line.strip() for line in value.strip().splitlines() if line.strip())
 
 
-def utc_now() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc).replace(microsecond=0)
+
+
+def to_iso(value: datetime) -> str:
+    return value.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def parse_iso(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc).replace(microsecond=0)
 
 
 def iso_hours_ago(hours_ago: int) -> str:
-    return (datetime.now(timezone.utc) - timedelta(hours=hours_ago)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    return to_iso(datetime.now(timezone.utc) - timedelta(hours=hours_ago))
+
+
+def offset_datetime(timestamp: datetime, minutes: int = 0, hours: int = 0) -> datetime:
+    return (timestamp + timedelta(hours=hours, minutes=minutes)).replace(microsecond=0)
 
 
 def offset_iso(timestamp: str, minutes: int = 0, hours: int = 0) -> str:
-    parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-    adjusted = parsed + timedelta(hours=hours, minutes=minutes)
-    return adjusted.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    return to_iso(offset_datetime(parse_iso(timestamp), minutes=minutes, hours=hours))
 
 
-def elapsed_hours(started_at: str, ended_at: str | None = None) -> float:
-    start = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
-    end = datetime.fromisoformat((ended_at or utc_now()).replace("Z", "+00:00"))
-    return max((end - start).total_seconds() / 3600, 0.0)
+def elapsed_hours(started_at: datetime, ended_at: datetime | None = None) -> float:
+    end = ended_at or utc_now()
+    return max((end - started_at).total_seconds() / 3600, 0.0)
 
 
-def classify_sla(status: str, priority: str, received_at: str, reviewed_at: str | None) -> str:
+def classify_sla(status: str, priority: str, received_at: datetime, reviewed_at: datetime | None) -> str:
     target_hours = REVIEW_SLA_HOURS.get(priority, 24.0)
     elapsed = elapsed_hours(received_at, reviewed_at if status != "awaiting_review" else None)
 

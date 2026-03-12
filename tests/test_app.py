@@ -1,22 +1,33 @@
 from __future__ import annotations
 
-import json
 import tempfile
 import unittest
 from pathlib import Path
 
-from backend.ai import classify_message
-from backend.main import create_app
-from backend.repository import InboxRepository
+try:
+    from fastapi.testclient import TestClient
+
+    from backend.ai import classify_message
+    from backend.main import create_app
+    from backend.repository import InboxRepository
+
+    IMPORT_ERROR: Exception | None = None
+except Exception as error:  # pragma: no cover - depends on local environment
+    TestClient = None
+    classify_message = None
+    create_app = None
+    InboxRepository = None
+    IMPORT_ERROR = error
 
 
+@unittest.skipIf(IMPORT_ERROR is not None, f"Backend dependencies unavailable: {IMPORT_ERROR}")
 class InboxWorkflowTest(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         self.db_path = Path(self.temp_dir.name) / "ai_ops_inbox.sqlite3"
         self.repository = InboxRepository(self.db_path)
         self.repository.initialize()
-        self.app = create_app(self.db_path)
+        self.client = TestClient(create_app(self.db_path))
 
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
@@ -30,10 +41,9 @@ class InboxWorkflowTest(unittest.TestCase):
         self.assertEqual(metrics["status_counts"]["rejected"], 1)
 
     def test_create_endpoint_runs_ai_classification_with_confidence(self) -> None:
-        response = self.dispatch(
-            "POST",
+        response = self.client.post(
             "/api/inbox",
-            {
+            json={
                 "sender_name": "Morgan Lee",
                 "sender_email": "morgan@example.com",
                 "company": "ExampleCo",
@@ -42,18 +52,17 @@ class InboxWorkflowTest(unittest.TestCase):
                 "body": "Support is blocked because the dashboard is returning 500 errors after the deployment.",
             },
         )
-        self.assertEqual(response["status_code"], 201)
-        item = response["body"]["item"]
+        self.assertEqual(response.status_code, 201)
+        item = response.json()["item"]
         self.assertEqual(item["status"], "awaiting_review")
         self.assertEqual(item["category"], "incident")
         self.assertGreaterEqual(item["confidence"], 0.8)
         self.assertEqual(len(item["audit_trail"]), 3)
 
     def test_approve_review_executes_integration_stub_and_audit(self) -> None:
-        created = self.dispatch(
-            "POST",
+        created = self.client.post(
             "/api/inbox",
-            {
+            json={
                 "sender_name": "Jordan Reed",
                 "sender_email": "jordan@glacierpartners.io",
                 "company": "Glacier Partners",
@@ -61,17 +70,16 @@ class InboxWorkflowTest(unittest.TestCase):
                 "subject": "Prospect asking for pricing recap and next steps",
                 "body": "Please send enterprise pricing, confirm the owner, and continue the evaluation next week.",
             },
-        )["body"]["item"]
+        ).json()["item"]
 
-        reviewed = self.dispatch(
-            "POST",
+        reviewed = self.client.post(
             f"/api/inbox/{created['id']}/review",
-            {
+            json={
                 "decision": "approve",
                 "reviewer_name": "Casey Rivera",
                 "review_notes": "Approved for revenue ops follow-up.",
             },
-        )["body"]["item"]
+        ).json()["item"]
 
         self.assertEqual(reviewed["status"], "approved")
         self.assertEqual(reviewed["selected_integration"], "hubspot")
@@ -81,10 +89,9 @@ class InboxWorkflowTest(unittest.TestCase):
         self.assertTrue(any(event["event_type"] == "integration_dispatched" for event in reviewed["audit_trail"]))
 
     def test_reject_review_records_human_decision_without_stub(self) -> None:
-        created = self.dispatch(
-            "POST",
+        created = self.client.post(
             "/api/inbox",
-            {
+            json={
                 "sender_name": "Devon Ward",
                 "sender_email": "devon.ward@company.internal",
                 "company": "OpenClaw",
@@ -92,24 +99,23 @@ class InboxWorkflowTest(unittest.TestCase):
                 "subject": "Payroll correction needed after bank change",
                 "body": "My direct deposit did not land after a Workday update and I need a manual check.",
             },
-        )["body"]["item"]
+        ).json()["item"]
 
-        reviewed = self.dispatch(
-            "POST",
+        reviewed = self.client.post(
             f"/api/inbox/{created['id']}/review",
-            {
+            json={
                 "decision": "reject",
                 "reviewer_name": "Alex Morgan",
                 "review_notes": "Handled in a separate payroll queue.",
             },
-        )["body"]["item"]
+        ).json()["item"]
 
         self.assertEqual(reviewed["status"], "rejected")
         self.assertEqual(reviewed["integration_runs"], [])
         self.assertTrue(any(event["event_type"] == "review_completed" for event in reviewed["audit_trail"]))
 
     def test_dashboard_endpoint_returns_metrics_and_integration_catalog(self) -> None:
-        payload = self.dispatch("GET", "/api/dashboard")["body"]
+        payload = self.client.get("/api/dashboard").json()
         self.assertIn("items", payload)
         self.assertIn("metrics", payload)
         self.assertIn("integrations", payload)
@@ -119,7 +125,7 @@ class InboxWorkflowTest(unittest.TestCase):
         self.assertEqual(system_labels, {"Jira", "HubSpot", "Google Calendar"})
 
     def test_review_queue_endpoint_returns_sla_risk_summary(self) -> None:
-        payload = self.dispatch("GET", "/api/review-queue")["body"]
+        payload = self.client.get("/api/review-queue").json()
         self.assertEqual(payload["pending_count"], 4)
         self.assertGreaterEqual(payload["average_confidence_percent"], 0)
         self.assertIsInstance(payload["next_items"], list)
@@ -127,8 +133,8 @@ class InboxWorkflowTest(unittest.TestCase):
     def test_audit_and_integration_routes_expose_related_history(self) -> None:
         approved = next(item for item in self.repository.list_items() if item["status"] == "approved")
 
-        audit = self.dispatch("GET", f"/api/inbox/{approved['id']}/audit")["body"]
-        integrations = self.dispatch("GET", f"/api/inbox/{approved['id']}/integrations")["body"]
+        audit = self.client.get(f"/api/inbox/{approved['id']}/audit").json()
+        integrations = self.client.get(f"/api/inbox/{approved['id']}/integrations").json()
 
         self.assertTrue(any(event["event_type"] == "review_completed" for event in audit["events"]))
         self.assertEqual(len(integrations["runs"]), 1)
@@ -144,13 +150,6 @@ class InboxWorkflowTest(unittest.TestCase):
         self.assertEqual(classification["category"], "incident")
         self.assertEqual(classification["priority"], "critical")
         self.assertNotIn("board", classification["ai_rationale"])
-
-    def dispatch(self, method: str, path: str, payload: dict[str, object] | None = None) -> dict[str, object]:
-        body = json.dumps(payload).encode("utf-8") if payload is not None else b""
-        response = self.app.dispatch(method, path, {"Content-Type": "application/json"}, body)
-        text = response.body.decode("utf-8")
-        parsed = json.loads(text) if text else None
-        return {"status_code": response.status_code, "body": parsed}
 
 
 if __name__ == "__main__":

@@ -10,7 +10,6 @@ if str(ROOT) not in sys.path:
 
 import uvicorn
 
-from backend.main import app
 from backend.repository import DB_PATH, InboxRepository
 
 
@@ -29,7 +28,7 @@ def main() -> None:
         return
 
     print(f"AI Ops Inbox running at http://{args.host}:{args.port}")
-    uvicorn.run(app, host=args.host, port=args.port)
+    uvicorn.run("backend.main:app", host=args.host, port=args.port, reload=False)
 
 
 if __name__ == "__main__":

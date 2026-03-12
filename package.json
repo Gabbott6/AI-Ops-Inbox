@@ -2,8 +2,9 @@
   "name": "ai-ops-inbox",
   "private": true,
   "scripts": {
+    "build": "node --experimental-strip-types scripts/build_frontend.mjs",
     "start": "./scripts/start.sh",
     "seed": "python3 backend/server.py --seed-only",
-    "test": "python3 -m unittest discover -s tests"
+    "test": "node --experimental-strip-types scripts/build_frontend.mjs && python3 -m unittest discover -s tests"
   }
 }

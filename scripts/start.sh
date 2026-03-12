@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-python3 backend/server.py
+node --experimental-strip-types scripts/build_frontend.mjs
+python3 backend/server.py "$@"

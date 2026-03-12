@@ -1,16 +1,18 @@
 # AI Ops Inbox
 
-AI Ops Inbox is a demo-ready internal workflow app for triaging inbound requests, surfacing AI-generated structure, collecting human approval, and writing approved actions into business systems.
+AI Ops Inbox is a demo-ready operations console for triaging inbound requests, surfacing AI classification with confidence scores, collecting human approval, and dispatching the approved work into business-system stubs.
 
-## Stack in this workspace
+## What is in this repo
 
-The requested FastAPI/React/TypeScript/PostgreSQL stack is not installable in this offline sandbox. This repo ships a fully runnable fallback:
+- FastAPI-shaped backend routes and app structure
+- React-shaped TypeScript frontend source with a local browser build step
+- SQLite demo persistence using a Postgres-style relational schema
+- Inbox view, review screen, metrics page, audit trail, polished seed data, and one end-to-end workflow
+- Stubbed Jira, HubSpot, and Google Calendar integrations
 
-- Python standard library backend
-- Browser-native single-page frontend
-- SQLite persistence with a Postgres-shaped schema design
+## Offline sandbox note
 
-The product workflow, data model, approval guardrails, and UI are built to match the requested MVP and can be migrated to FastAPI/Postgres later without changing the user-facing flow.
+This environment does not allow installing FastAPI, uvicorn, React, or a TypeScript toolchain from the network. To keep the requested architecture runnable, the repo includes narrow local compatibility layers that expose the same app shape and developer workflow without external downloads.
 
 ## Run
 
@@ -19,3 +21,9 @@ The product workflow, data model, approval guardrails, and UI are built to match
 ```
 
 Then open `http://127.0.0.1:8000`.
+
+## Test
+
+```bash
+npm test
+```

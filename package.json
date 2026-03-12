@@ -1,0 +1,9 @@
+{
+  "name": "ai-ops-inbox",
+  "private": true,
+  "scripts": {
+    "start": "./scripts/start.sh",
+    "seed": "python3 backend/server.py --seed-only",
+    "test": "python3 -m unittest discover -s tests"
+  }
+}

@@ -3,151 +3,21 @@ import type { Child } from "react";
 import { createRoot } from "react-dom/client";
 
 import { api } from "./api";
-
-type Tone = "neutral" | "success" | "warning" | "danger" | "accent";
-
-interface AuditEvent {
-  id: number;
-  actor_type: string;
-  actor_name: string;
-  event_type: string;
-  description: string;
-  metadata: Record<string, unknown>;
-  created_at: string;
-}
-
-interface IntegrationRun {
-  id: number;
-  system: string;
-  external_id: string;
-  status: string;
-  payload: Record<string, unknown>;
-  created_at: string;
-}
-
-interface InboxItem {
-  id: number;
-  external_id: string;
-  source: string;
-  sender_name: string;
-  sender_email: string;
-  company: string;
-  subject: string;
-  body: string;
-  status: string;
-  priority: string;
-  category: string;
-  category_label: string;
-  ai_summary: string;
-  ai_rationale: string;
-  ai_recommended_action: string;
-  confidence: number;
-  confidence_percent: number;
-  confidence_label: string;
-  suggested_integration: string;
-  selected_integration: string;
-  integration_status: string;
-  integration_reference: string | null;
-  reviewed_by: string | null;
-  review_notes: string | null;
-  received_at: string;
-  reviewed_at: string | null;
-  created_at: string;
-  updated_at: string;
-  audit_trail?: AuditEvent[];
-  integration_runs?: IntegrationRun[];
-}
-
-interface KPI {
-  label: string;
-  value: string | number;
-  tone: Tone;
-}
-
-interface CountRow {
-  label: string;
-  count: number;
-}
-
-interface IntegrationSummary {
-  system: string;
-  count: number;
-  last_run_at: string | null;
-}
-
-interface ReviewSummary {
-  external_id: string;
-  subject: string;
-  status: string;
-  reviewed_by: string;
-  reviewed_at: string;
-  selected_integration: string;
-}
-
-interface Metrics {
-  kpis: KPI[];
-  status_counts: Record<string, number>;
-  category_counts: CountRow[];
-  confidence_bands: CountRow[];
-  average_review_hours: number;
-  integration_activity: IntegrationSummary[];
-  recent_reviews: ReviewSummary[];
-}
-
-interface IntegrationSystem {
-  key: string;
-  label: string;
-  headline: string;
-  description: string;
-  count: number;
-  last_run_at: string | null;
-}
-
-interface IntegrationCatalog {
-  systems: IntegrationSystem[];
-  recent_runs: Array<{
-    system: string;
-    external_id: string;
-    status: string;
-    subject: string;
-    item_external_id: string;
-    created_at: string;
-  }>;
-}
-
-interface WorkflowOverview {
-  title: string;
-  steps: string[];
-}
-
-interface DashboardPayload {
-  items: InboxItem[];
-  metrics: Metrics;
-  integrations: IntegrationCatalog;
-  workflow: WorkflowOverview;
-}
-
-interface AppState {
-  activeTab: "inbox" | "metrics";
-  loading: boolean;
-  detailLoading: boolean;
-  creating: boolean;
-  reviewing: boolean;
-  items: InboxItem[];
-  selectedId: number | null;
-  selectedItem: InboxItem | null;
-  metrics: Metrics | null;
-  integrations: IntegrationCatalog | null;
-  workflow: WorkflowOverview | null;
-  statusFilter: string;
-  appliedSearch: string;
-  banner: { message: string; tone: Tone } | null;
-}
+import type {
+  AppTab,
+  InboxItem,
+  IntegrationCatalog,
+  Metrics,
+  ReviewQueueSummary,
+  Tone,
+  WorkflowOverview,
+} from "./types";
+import { classNames, formatDate, formatRelative, stringifyPayload } from "./utils";
 
 const h = createElement;
 
 const STATUS_LABELS: Record<string, string> = {
-  awaiting_review: "Awaiting Review",
+  awaiting_review: "Awaiting review",
   approved: "Approved",
   rejected: "Rejected",
 };
@@ -163,13 +33,45 @@ const INTEGRATION_LABELS: Record<string, string> = {
   jira: "Jira",
   hubspot: "HubSpot",
   google_calendar: "Google Calendar",
-  manual_queue: "Human Queue",
+  manual_queue: "Human queue",
 };
 
 const SOURCE_LABELS: Record<string, string> = {
   email: "Email",
-  web_form: "Web Form",
+  web_form: "Web form",
 };
+
+const SAMPLE_INTAKE = {
+  sender_name: "Taylor Nguyen",
+  sender_email: "taylor.nguyen@lighthousebank.com",
+  company: "Lighthouse Bank",
+  source: "email",
+  subject: "Prospect needs pricing recap and a rescheduled pilot review",
+  body: "Please send a pricing recap, confirm the security review owner, and move next Tuesday's pilot review to Thursday afternoon.",
+};
+
+interface BannerState {
+  message: string;
+  tone: Tone;
+}
+
+interface AppState {
+  activeTab: AppTab;
+  loading: boolean;
+  detailLoading: boolean;
+  creating: boolean;
+  reviewing: boolean;
+  items: InboxItem[];
+  selectedId: number | null;
+  selectedItem: InboxItem | null;
+  metrics: Metrics | null;
+  integrations: IntegrationCatalog | null;
+  reviewQueue: ReviewQueueSummary | null;
+  workflow: WorkflowOverview | null;
+  statusFilter: string;
+  appliedSearch: string;
+  banner: BannerState | null;
+}
 
 const INITIAL_STATE: AppState = {
   activeTab: "inbox",
@@ -182,19 +84,11 @@ const INITIAL_STATE: AppState = {
   selectedItem: null,
   metrics: null,
   integrations: null,
+  reviewQueue: null,
   workflow: null,
   statusFilter: "all",
   appliedSearch: "",
   banner: null,
-};
-
-const SAMPLE_INTAKE = {
-  sender_name: "Taylor Nguyen",
-  sender_email: "taylor.nguyen@lighthousebank.com",
-  company: "Lighthouse Bank",
-  source: "email",
-  subject: "Prospect needs pricing recap and a rescheduled pilot review",
-  body: "Please send a pricing recap, confirm the security review owner, and move next Tuesday's pilot review to Thursday afternoon.",
 };
 
 let bannerTimeoutId = 0;
@@ -207,7 +101,7 @@ function App(): Child {
     setState((previous) => ({ ...previous, banner: { message, tone } }));
     bannerTimeoutId = window.setTimeout(() => {
       setState((previous) => ({ ...previous, banner: null }));
-    }, 3600);
+    }, 3200);
   };
 
   const loadItem = async (itemId: number): Promise<void> => {
@@ -226,7 +120,7 @@ function App(): Child {
     }
   };
 
-  const loadDashboard = async (
+  const refreshWorkspace = async (
     statusFilter: string = state.statusFilter,
     search: string = state.appliedSearch,
     preferredId: number | null = state.selectedId
@@ -239,15 +133,24 @@ function App(): Child {
     }));
 
     try {
-      const payload = (await api.dashboard(statusFilter, search)) as DashboardPayload;
-      const nextSelectedId = resolveSelectedId(payload.items, preferredId);
+      const [inboxPayload, metrics, integrations, reviewQueue, workflow] = await Promise.all([
+        api.inbox(statusFilter, search),
+        api.metrics(),
+        api.integrations(),
+        api.reviewQueue(),
+        api.workflow(),
+      ]);
+
+      const nextSelectedId = resolveSelectedId(inboxPayload.items, preferredId);
+
       setState((previous) => ({
         ...previous,
         loading: false,
-        items: payload.items,
-        metrics: payload.metrics,
-        integrations: payload.integrations,
-        workflow: payload.workflow,
+        items: inboxPayload.items,
+        metrics,
+        integrations,
+        reviewQueue,
+        workflow,
         selectedId: nextSelectedId,
         selectedItem: nextSelectedId === previous.selectedItem?.id ? previous.selectedItem : null,
       }));
@@ -255,10 +158,10 @@ function App(): Child {
       if (nextSelectedId) {
         await loadItem(nextSelectedId);
       } else {
-        setState((previous) => ({ ...previous, selectedItem: null, detailLoading: false }));
+        setState((previous) => ({ ...previous, detailLoading: false, selectedItem: null }));
       }
     } catch (error) {
-      setState((previous) => ({ ...previous, loading: false }));
+      setState((previous) => ({ ...previous, loading: false, detailLoading: false }));
       showBanner((error as Error).message, "danger");
     }
   };
@@ -266,6 +169,7 @@ function App(): Child {
   const createInboxItem = async (
     payload: Record<string, unknown>,
     successMessage: string,
+    nextTab: AppTab,
     form?: HTMLFormElement | null
   ): Promise<void> => {
     setState((previous) => ({ ...previous, creating: true }));
@@ -274,9 +178,9 @@ function App(): Child {
       if (form) {
         form.reset();
       }
+      await refreshWorkspace(state.statusFilter, state.appliedSearch, response.item.id);
+      setState((previous) => ({ ...previous, activeTab: nextTab }));
       showBanner(successMessage, "success");
-      await loadDashboard(state.statusFilter, state.appliedSearch, response.item.id);
-      setState((previous) => ({ ...previous, activeTab: "inbox" }));
     } catch (error) {
       showBanner((error as Error).message, "danger");
     } finally {
@@ -300,12 +204,12 @@ function App(): Child {
     setState((previous) => ({ ...previous, reviewing: true }));
     try {
       const response = await api.reviewItem(state.selectedId, payload);
-      setState((previous) => ({ ...previous, selectedItem: response.item }));
+      setState((previous) => ({ ...previous, selectedItem: response.item, activeTab: "review" }));
+      await refreshWorkspace(state.statusFilter, state.appliedSearch, response.item.id);
       showBanner(
-        decision === "approve" ? "Review approved and workflow advanced." : "Item rejected and logged in the audit trail.",
+        decision === "approve" ? "Review approved and integration stub dispatched." : "Request rejected and logged for audit.",
         decision === "approve" ? "accent" : "warning"
       );
-      await loadDashboard(state.statusFilter, state.appliedSearch, response.item.id);
     } catch (error) {
       showBanner((error as Error).message, "danger");
     } finally {
@@ -314,14 +218,10 @@ function App(): Child {
   };
 
   useEffect(() => {
-    void loadDashboard();
+    void refreshWorkspace();
   }, []);
 
-  const handleTabChange = (tab: "inbox" | "metrics"): void => {
-    setState((previous) => ({ ...previous, activeTab: tab }));
-  };
-
-  const handleCreateSubmit = (event: Event): void => {
+  const handleComposeSubmit = (event: Event): void => {
     event.preventDefault();
     const form = event.currentTarget as HTMLFormElement | null;
     if (!form) {
@@ -332,15 +232,15 @@ function App(): Child {
       sender_name: String(formData.get("sender_name") || ""),
       sender_email: String(formData.get("sender_email") || ""),
       company: String(formData.get("company") || ""),
-      source: "email",
+      source: String(formData.get("source") || "email"),
       subject: String(formData.get("subject") || ""),
       body: String(formData.get("body") || ""),
     };
-    void createInboxItem(payload, "Inbound request created and queued for review.", form);
+    void createInboxItem(payload, "Inbound request queued and opened in the review screen.", "review", form);
   };
 
   const handleSampleCreate = (): void => {
-    void createInboxItem(SAMPLE_INTAKE, "Sample workflow created. Review it from the inbox to complete the handoff.");
+    void createInboxItem(SAMPLE_INTAKE, "Sample workflow created. Review it to complete the handoff.", "review");
   };
 
   const handleSearchSubmit = (event: Event): void => {
@@ -349,25 +249,21 @@ function App(): Child {
     if (!form) {
       return;
     }
-    const value = String(new FormData(form).get("search") || "").trim();
-    void loadDashboard(state.statusFilter, value, state.selectedId);
+    const search = String(new FormData(form).get("search") || "").trim();
+    void refreshWorkspace(state.statusFilter, search, state.selectedId);
   };
 
   const handleClearSearch = (): void => {
-    void loadDashboard(state.statusFilter, "", state.selectedId);
+    void refreshWorkspace(state.statusFilter, "", state.selectedId);
   };
 
   const handleFilterChange = (statusFilter: string): void => {
-    void loadDashboard(statusFilter, state.appliedSearch, state.selectedId);
-  };
-
-  const handleSelectItem = (itemId: number): void => {
-    void loadItem(itemId);
+    void refreshWorkspace(statusFilter, state.appliedSearch, state.selectedId);
   };
 
   const handleReviewClick = (decision: "approve" | "reject", event: Event): void => {
-    const button = event.currentTarget as HTMLElement | null;
-    const form = button?.closest("form") as HTMLFormElement | null;
+    const target = event.currentTarget as HTMLElement | null;
+    const form = target?.closest("form") as HTMLFormElement | null;
     if (!form) {
       return;
     }
@@ -377,73 +273,61 @@ function App(): Child {
   return h(
     "main",
     { className: "app-shell" },
-    renderTopbar(state, handleTabChange, showBanner, loadDashboard),
-    renderHero(state, handleCreateSubmit, handleSampleCreate),
+    renderHeader(state, showBanner, refreshWorkspace),
+    renderHero(state, handleComposeSubmit, handleSampleCreate),
+    renderTabRow(state, (tab) => setState((previous) => ({ ...previous, activeTab: tab }))),
     state.activeTab === "inbox"
-      ? renderInboxView(state, {
-          onSelectItem: handleSelectItem,
+      ? renderInboxScreen(state, {
+          onSelectItem: (itemId) => void loadItem(itemId),
           onFilterChange: handleFilterChange,
           onSearchSubmit: handleSearchSubmit,
           onClearSearch: handleClearSearch,
-          onReviewClick: handleReviewClick,
-          onRefresh: () => void loadDashboard(state.statusFilter, state.appliedSearch, state.selectedId),
+          onOpenReview: () => setState((previous) => ({ ...previous, activeTab: "review" })),
+          onRefresh: () => void refreshWorkspace(state.statusFilter, state.appliedSearch, state.selectedId),
         })
-      : renderMetricsView(state),
+      : state.activeTab === "review"
+        ? renderReviewScreen(state, {
+            onReviewClick: handleReviewClick,
+            onBackToInbox: () => setState((previous) => ({ ...previous, activeTab: "inbox" })),
+            onRefresh: () => void refreshWorkspace(state.statusFilter, state.appliedSearch, state.selectedId),
+          })
+        : renderMetricsScreen(state),
     renderFooter(state)
   );
 }
 
-function renderTopbar(
+function renderHeader(
   state: AppState,
-  onTabChange: (tab: "inbox" | "metrics") => void,
   showBanner: (message: string, tone?: Tone) => void,
-  loadDashboard: (statusFilter?: string, search?: string, preferredId?: number | null) => Promise<void>
+  refreshWorkspace: (statusFilter?: string, search?: string, preferredId?: number | null) => Promise<void>
 ): Child {
-  const totalItems = state.metrics?.kpis[0]?.value || state.items.length;
   return h(
     "header",
-    { className: "topbar" },
+    { className: "topbar panel" },
     h(
       "div",
-      { className: "brand-lockup" },
-      h("span", { className: "eyebrow" }, "AI Workflow Ops"),
+      { className: "brand-block" },
+      h("span", { className: "eyebrow" }, "FastAPI workflow backend"),
       h("h1", null, "AI Ops Inbox"),
-      h("p", { className: "topbar-copy" }, "Fast triage, human approval, and integration-ready handoff in one queue.")
+      h(
+        "p",
+        { className: "lede" },
+        "Inbox triage, AI classification, confidence scoring, human approval, and integration stubs in one portable demo."
+      )
     ),
     h(
       "div",
       { className: "topbar-actions" },
-      h("span", { className: "meta-chip" }, `${totalItems} active items`),
-      h(
-        "nav",
-        { className: "tab-row" },
-        h(
-          "button",
-          {
-            type: "button",
-            className: classNames("tab-button", state.activeTab === "inbox" ? "is-active" : ""),
-            onClick: () => onTabChange("inbox"),
-          },
-          "Inbox"
-        ),
-        h(
-          "button",
-          {
-            type: "button",
-            className: classNames("tab-button", state.activeTab === "metrics" ? "is-active" : ""),
-            onClick: () => onTabChange("metrics"),
-          },
-          "Metrics"
-        )
-      ),
+      h("span", { className: "stat-pill" }, `${state.reviewQueue?.pending_count || 0} awaiting review`),
+      h("span", { className: "stat-pill" }, `${state.metrics?.approval_rate || 0}% approval rate`),
       h(
         "button",
         {
           type: "button",
           className: "secondary-button",
           onClick: () => {
-            void loadDashboard(state.statusFilter, state.appliedSearch, state.selectedId);
-            showBanner("Dashboard refreshed.", "neutral");
+            void refreshWorkspace(state.statusFilter, state.appliedSearch, state.selectedId);
+            showBanner("Workspace refreshed.", "neutral");
           },
         },
         "Refresh"
@@ -452,236 +336,654 @@ function renderTopbar(
   );
 }
 
-function renderHero(state: AppState, onCreateSubmit: (event: Event) => void, onSampleCreate: () => void): Child {
+function renderHero(state: AppState, onComposeSubmit: (event: Event) => void, onSampleCreate: () => void): Child {
   return h(
     "section",
     { className: "hero-grid" },
     h(
       "section",
-      { className: "hero-card hero-copy" },
-      h("span", { className: "section-kicker" }, "Review workflow"),
-      h("h2", null, "Inbox decisions with AI classification and human approval."),
+      { className: "panel hero-panel" },
+      h("span", { className: "eyebrow" }, "Workflow brief"),
+      h("h2", null, "Review the AI recommendation before the handoff leaves the queue."),
       h(
         "p",
-        { className: "hero-text" },
-        "Every inbound message gets a category, confidence score, recommended action, and suggested system handoff before a human reviewer approves the next step."
-      ),
-      h(
-        "div",
-        { className: "meta-row" },
-        h("span", { className: "meta-chip" }, "FastAPI-style backend"),
-        h("span", { className: "meta-chip" }, "React-style TypeScript UI"),
-        h("span", { className: "meta-chip" }, "SQLite demo with Postgres-shaped schema")
+        { className: "muted-copy" },
+        "Every item lands with a category, confidence score, rationale, suggested action, and recommended integration target. Human review decides the final move."
       ),
       renderBanner(state.banner),
-      state.workflow
-        ? h(
+      h(
+        "div",
+        { className: "workflow-grid" },
+        h(
+          "section",
+          { className: "subpanel workflow-card" },
+          h("span", { className: "section-label" }, state.workflow?.title || "One workflow from intake to approval"),
+          h(
             "div",
-            { className: "workflow-card" },
-            h("div", { className: "section-kicker" }, state.workflow.title),
-            h(
-              "div",
-              { className: "workflow-steps" },
-              state.workflow.steps.map((step, index) =>
-                h(
-                  "div",
-                  { className: "workflow-step" },
-                  h("span", { className: "step-number" }, `${index + 1}`),
-                  h("p", null, step)
-                )
+            { className: "workflow-steps" },
+            (state.workflow?.steps || []).map((step, index) =>
+              h(
+                "div",
+                { className: "workflow-step" },
+                h("span", { className: "step-marker" }, `${index + 1}`),
+                h("p", null, step)
               )
             )
           )
-        : null
+        ),
+        renderWorkflowSpotlight(state)
+      )
     ),
     h(
       "section",
-      { className: "hero-card compose-card" },
-      h(
-        "div",
-        { className: "panel-heading" },
-        h("span", { className: "section-kicker" }, "Simulate intake"),
-        h("h3", null, "Create a new inbox item")
-      ),
+      { className: "panel compose-panel" },
+      h("span", { className: "eyebrow" }, "Simulate intake"),
+      h("h3", null, "Queue a new request"),
       h(
         "form",
-        { className: "compose-form", onSubmit: onCreateSubmit },
+        { className: "compose-form", onSubmit: onComposeSubmit },
         renderField("Sender name", h("input", { name: "sender_name", type: "text", placeholder: "Avery Chen", required: true })),
         renderField("Sender email", h("input", { name: "sender_email", type: "email", placeholder: "avery@company.example", required: true })),
         renderField("Company", h("input", { name: "company", type: "text", placeholder: "Northwind Labs", required: true })),
-        renderField("Subject", h("input", { name: "subject", type: "text", placeholder: "Production export broken after deploy", required: true, maxLength: 140 })),
+        renderField(
+          "Source",
+          h(
+            "select",
+            { name: "source" },
+            h("option", { value: "email" }, "Email"),
+            h("option", { value: "web_form" }, "Web form")
+          )
+        ),
+        renderField("Subject", h("input", { name: "subject", type: "text", placeholder: "Production export broken after deploy", required: true })),
         renderField(
           "Body",
           h("textarea", {
             name: "body",
             rows: "5",
-            placeholder: "Describe the request, urgency, and any context that should influence routing.",
+            placeholder: "Describe the request, urgency, and the expected next action.",
             required: true,
           })
         ),
         h(
           "div",
           { className: "button-row" },
-          h("button", { type: "submit", className: "primary-button", disabled: state.creating }, state.creating ? "Creating..." : "Queue request"),
-          h("button", { type: "button", className: "secondary-button", onClick: onSampleCreate, disabled: state.creating }, "Create sample workflow")
+          h("button", { type: "submit", className: "primary-button", disabled: state.creating }, state.creating ? "Queueing..." : "Queue request"),
+          h("button", { type: "button", className: "secondary-button", disabled: state.creating, onClick: onSampleCreate }, "Create sample workflow")
         )
       )
     )
   );
 }
 
-function renderInboxView(
+function renderWorkflowSpotlight(state: AppState): Child {
+  const spotlight = state.workflow?.spotlight;
+  if (!spotlight || !spotlight.item_external_id) {
+    return h(
+      "section",
+      { className: "subpanel spotlight-card" },
+      h("span", { className: "section-label" }, "Workflow spotlight"),
+      h("strong", null, "No completed workflow yet"),
+      h("p", { className: "muted-copy" }, "Approve a queued item to populate the completed end-to-end workflow story.")
+    );
+  }
+
+  return h(
+    "section",
+    { className: "subpanel spotlight-card" },
+    h("span", { className: "section-label" }, "Workflow spotlight"),
+    h("strong", null, spotlight.title),
+    h("p", { className: "muted-copy" }, spotlight.subject || "Completed request"),
+    h(
+      "div",
+      { className: "badge-row" },
+      statusBadge(spotlight.status),
+      integrationBadge(spotlight.selected_integration || ""),
+      h("span", { className: "meta-chip" }, spotlight.integration_reference || "No reference")
+    ),
+    h(
+      "div",
+      { className: "timeline compact-timeline" },
+      spotlight.steps.slice(0, 4).map((step) =>
+        h(
+          "div",
+          { className: "timeline-row compact" },
+          h("div", { className: "timeline-marker" }),
+          h(
+            "div",
+            null,
+            h("strong", null, step.title),
+            h("span", null, `${step.actor} • ${formatRelative(step.timestamp)}`)
+          )
+        )
+      )
+    )
+  );
+}
+
+function renderTabRow(state: AppState, onTabChange: (tab: AppTab) => void): Child {
+  const tabs: Array<{ key: AppTab; label: string }> = [
+    { key: "inbox", label: "Inbox" },
+    { key: "review", label: "Review" },
+    { key: "metrics", label: "Metrics" },
+  ];
+
+  return h(
+    "nav",
+    { className: "tab-bar panel" },
+    tabs.map((tab) =>
+      h(
+        "button",
+        {
+          type: "button",
+          className: classNames("tab-button", state.activeTab === tab.key && "is-active"),
+          onClick: () => onTabChange(tab.key),
+        },
+        tab.label
+      )
+    )
+  );
+}
+
+function renderInboxScreen(
   state: AppState,
   handlers: {
     onSelectItem: (itemId: number) => void;
     onFilterChange: (statusFilter: string) => void;
     onSearchSubmit: (event: Event) => void;
     onClearSearch: () => void;
-    onReviewClick: (decision: "approve" | "reject", event: Event) => void;
+    onOpenReview: () => void;
     onRefresh: () => void;
   }
 ): Child {
   return h(
     "section",
-    { className: "workspace" },
+    { className: "screen-stack" },
     h(
-      "aside",
-      { className: "surface-panel inbox-panel" },
+      "div",
+      { className: "summary-grid" },
+      summaryCard("Queue size", String(state.reviewQueue?.pending_count || 0), "Waiting for human approval"),
+      summaryCard("Critical now", String(state.reviewQueue?.critical_count || 0), "High urgency requests in the lane"),
+      summaryCard("At risk", String(state.reviewQueue?.at_risk_count || 0), "Approaching or past SLA"),
+      summaryCard(
+        "Oldest wait",
+        `${state.reviewQueue?.oldest_wait_hours || 0}h`,
+        `${state.reviewQueue?.average_confidence_percent || 0}% average queue confidence`
+      )
+    ),
+    h(
+      "div",
+      { className: "workspace-grid" },
       h(
-        "div",
-        { className: "panel-heading split-row" },
+        "section",
+        { className: "panel queue-panel" },
         h(
           "div",
-          null,
-          h("span", { className: "section-kicker" }, "Inbox"),
-          h("h3", null, "AI-triaged queue")
+          { className: "panel-header split" },
+          h(
+            "div",
+            null,
+            h("span", { className: "section-label" }, "Inbox"),
+            h("h3", null, "Requests ready for triage")
+          ),
+          h("button", { type: "button", className: "secondary-button", onClick: handlers.onRefresh }, "Refresh")
         ),
-        h("button", { type: "button", className: "secondary-button", onClick: handlers.onRefresh }, "Refresh")
+        h(
+          "form",
+          { className: "search-row", onSubmit: handlers.onSearchSubmit },
+          h("input", {
+            name: "search",
+            type: "search",
+            value: state.appliedSearch,
+            placeholder: "Search sender, company, or summary",
+          }),
+          h("button", { type: "submit", className: "primary-button slim" }, "Apply"),
+          h("button", { type: "button", className: "secondary-button slim", onClick: handlers.onClearSearch }, "Clear")
+        ),
+        renderFilterRow(state, handlers.onFilterChange),
+        renderInboxList(state, handlers.onSelectItem)
       ),
-      h(
-        "form",
-        { className: "search-row", onSubmit: handlers.onSearchSubmit },
-        h("input", {
-          name: "search",
-          type: "search",
-          placeholder: "Search sender, summary, or subject",
-          value: state.appliedSearch,
-        }),
-        h("button", { type: "submit", className: "primary-button slim-button" }, "Apply"),
-        h("button", { type: "button", className: "secondary-button slim-button", onClick: handlers.onClearSearch }, "Clear")
-      ),
-      renderFilterRow(state, handlers.onFilterChange),
-      renderInboxList(state, handlers.onSelectItem)
-    ),
-    h("section", { className: "surface-panel detail-panel" }, renderDetail(state, handlers.onReviewClick))
+      h("section", { className: "panel snapshot-panel" }, renderInboxSnapshot(state, handlers.onOpenReview))
+    )
   );
 }
 
-function renderMetricsView(state: AppState): Child {
-  if (!state.metrics || !state.integrations) {
-    return h("section", { className: "metrics-grid" }, h("div", { className: "empty-state" }, "Loading metrics..."));
+function renderInboxSnapshot(state: AppState, onOpenReview: () => void): Child {
+  if (state.detailLoading && !state.selectedItem) {
+    return emptyState("Loading request details...", "The selected request snapshot will appear here.");
   }
 
-  const totalCategories = Math.max(state.metrics.kpis[0]?.value as number, 1);
-  const totalConfidence = state.metrics.confidence_bands.reduce((total, item) => total + item.count, 0) || 1;
-  const totalIntegrationRuns = state.integrations.systems.reduce((total, item) => total + item.count, 0) || 1;
+  if (!state.selectedItem) {
+    return emptyState("Select a queue item", "Pick a request to inspect the AI routing packet before opening the review screen.");
+  }
+
+  const item = state.selectedItem;
+  return h(
+    "div",
+    { className: "detail-stack" },
+    h(
+      "div",
+      { className: "panel-header" },
+      h("span", { className: "section-label" }, "Selected request"),
+      h("h3", null, item.subject)
+    ),
+    h(
+      "div",
+      { className: "badge-row" },
+      statusBadge(item.status),
+      priorityBadge(item.priority),
+      integrationBadge(item.selected_integration),
+      slaBadge(item.sla_status)
+    ),
+    h("p", { className: "muted-copy" }, item.ai_summary),
+    h(
+      "div",
+      { className: "meta-grid" },
+      metaCell("Sender", `${item.sender_name} • ${item.sender_email}`),
+      metaCell("Company", item.company),
+      metaCell("Category", item.category_label),
+      metaCell("Workflow stage", item.workflow_stage)
+    ),
+    h(
+      "section",
+      { className: "subpanel analysis-card" },
+      h("span", { className: "section-label" }, "AI packet"),
+      h("strong", null, `${item.confidence_percent}% confidence`),
+      h("div", { className: "confidence-bar" }, h("span", { className: "confidence-fill", style: `width:${item.confidence_percent}%` })),
+      h("p", null, item.ai_rationale)
+    ),
+    h(
+      "section",
+      { className: "subpanel" },
+      h("span", { className: "section-label" }, "Queue timing"),
+      h("strong", null, `${item.age_hours}h in queue`),
+      h(
+        "p",
+        { className: "muted-copy" },
+        item.sla_remaining_hours !== null
+          ? `${item.sla_remaining_hours}h remaining before the ${item.priority_label.toLowerCase()}-priority SLA target.`
+          : "This request has already been reviewed."
+      )
+    ),
+    h(
+      "div",
+      { className: "button-row" },
+      h("button", { type: "button", className: "primary-button", onClick: onOpenReview }, "Open review screen")
+    )
+  );
+}
+
+function renderReviewScreen(
+  state: AppState,
+  handlers: {
+    onReviewClick: (decision: "approve" | "reject", event: Event) => void;
+    onBackToInbox: () => void;
+    onRefresh: () => void;
+  }
+): Child {
+  if (state.detailLoading && !state.selectedItem) {
+    return h("section", { className: "panel detail-panel" }, emptyState("Loading review packet...", "The selected item is still loading."));
+  }
+
+  if (!state.selectedItem) {
+    return h(
+      "section",
+      { className: "panel detail-panel" },
+      emptyState("No request selected", "Open an inbox item first, then come back here to approve or reject it.")
+    );
+  }
+
+  const item = state.selectedItem;
+  return h(
+    "section",
+    { className: "screen-stack" },
+    h(
+      "div",
+      { className: "review-header panel" },
+      h(
+        "div",
+        null,
+        h("span", { className: "section-label" }, `${item.external_id} • ${SOURCE_LABELS[item.source] || item.source}`),
+        h("h2", null, item.subject),
+        h("p", { className: "muted-copy" }, item.ai_summary)
+      ),
+      h(
+        "div",
+        { className: "button-row" },
+        h("button", { type: "button", className: "secondary-button", onClick: handlers.onBackToInbox }, "Back to inbox"),
+        h("button", { type: "button", className: "secondary-button", onClick: handlers.onRefresh }, "Refresh")
+      )
+    ),
+    h(
+      "div",
+      { className: "review-grid" },
+      h(
+        "section",
+        { className: "panel review-main" },
+        h(
+          "div",
+          { className: "badge-row" },
+          statusBadge(item.status),
+          priorityBadge(item.priority),
+          integrationBadge(item.selected_integration),
+          slaBadge(item.sla_status)
+        ),
+        h(
+          "div",
+          { className: "meta-grid" },
+          metaCell("Requester", `${item.sender_name} • ${item.sender_email}`),
+          metaCell("Company", item.company),
+          metaCell("Received", formatDate(item.received_at)),
+          metaCell("Workflow stage", item.workflow_stage),
+          metaCell("Suggested action", INTEGRATION_LABELS[item.suggested_integration] || item.suggested_integration),
+          metaCell("Integration ref", item.integration_reference || "Pending")
+        ),
+        h(
+          "div",
+          { className: "analysis-grid" },
+          h(
+            "section",
+            { className: "subpanel analysis-card" },
+            h("span", { className: "section-label" }, "Classification"),
+            h("strong", null, item.category_label),
+            h("p", null, item.ai_rationale)
+          ),
+          h(
+            "section",
+            { className: "subpanel analysis-card" },
+            h("span", { className: "section-label" }, "Confidence"),
+            h("strong", null, `${item.confidence_percent}% • ${item.confidence_label}`),
+            h("div", { className: "confidence-bar" }, h("span", { className: "confidence-fill", style: `width:${item.confidence_percent}%` })),
+            h("p", null, item.ai_recommended_action)
+          )
+        ),
+        h(
+          "section",
+          { className: "subpanel body-card" },
+          h("span", { className: "section-label" }, "Inbound message"),
+          h("p", null, item.body)
+        ),
+        item.status === "awaiting_review"
+          ? renderReviewForm(item, state.reviewing, handlers.onReviewClick)
+          : renderOutcomeCard(item),
+        renderIntegrationRuns(item)
+      ),
+      h(
+        "aside",
+        { className: "panel review-side" },
+        h(
+          "section",
+          { className: "subpanel" },
+          h("span", { className: "section-label" }, "Workflow timeline"),
+          h(
+            "div",
+            { className: "timeline" },
+            (item.workflow_steps || []).map((step) =>
+              h(
+                "div",
+                { className: "timeline-row" },
+                h("div", { className: "timeline-marker" }),
+                h(
+                  "div",
+                  { className: "timeline-copy" },
+                  h("strong", null, step.title),
+                  h("span", null, `${step.actor} • ${formatDate(step.timestamp)}`)
+                )
+              )
+            )
+          )
+        ),
+        renderAuditTrail(item)
+      )
+    )
+  );
+}
+
+function renderReviewForm(item: InboxItem, reviewing: boolean, onReviewClick: (decision: "approve" | "reject", event: Event) => void): Child {
+  return h(
+    "section",
+    { className: "subpanel review-card" },
+    h("span", { className: "section-label" }, "Human review"),
+    h("h3", null, "Approve the recommendation or route it elsewhere"),
+    h(
+      "form",
+      { className: "review-form" },
+      renderField("Reviewer", h("input", { name: "reviewer_name", type: "text", value: "Casey Rivera", required: true })),
+      renderField(
+        "Integration target",
+        h(
+          "select",
+          { name: "integration_target", value: item.selected_integration },
+          h("option", { value: "jira" }, "Jira"),
+          h("option", { value: "hubspot" }, "HubSpot"),
+          h("option", { value: "google_calendar" }, "Google Calendar"),
+          h("option", { value: "manual_queue" }, "Human queue")
+        )
+      ),
+      renderField(
+        "Review notes",
+        h("textarea", {
+          name: "review_notes",
+          rows: "4",
+          placeholder: "Record the human reasoning that should appear in the audit trail.",
+        })
+      ),
+      h(
+        "div",
+        { className: "button-row" },
+        h(
+          "button",
+          {
+            type: "button",
+            className: "primary-button",
+            disabled: reviewing,
+            onClick: (event: Event) => onReviewClick("approve", event),
+          },
+          reviewing ? "Submitting..." : "Approve and run stub"
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            className: "secondary-button tone-warning",
+            disabled: reviewing,
+            onClick: (event: Event) => onReviewClick("reject", event),
+          },
+          "Reject"
+        )
+      )
+    )
+  );
+}
+
+function renderOutcomeCard(item: InboxItem): Child {
+  return h(
+    "section",
+    { className: "subpanel outcome-card" },
+    h("span", { className: "section-label" }, "Review outcome"),
+    h(
+      "div",
+      { className: "meta-grid" },
+      metaCell("Decision", STATUS_LABELS[item.status] || item.status),
+      metaCell("Reviewer", item.reviewed_by || "Unknown"),
+      metaCell("Reviewed", item.reviewed_at ? formatDate(item.reviewed_at) : "Pending"),
+      metaCell("Target", INTEGRATION_LABELS[item.selected_integration] || item.selected_integration)
+    ),
+    item.review_notes ? h("p", { className: "muted-copy" }, item.review_notes) : null
+  );
+}
+
+function renderIntegrationRuns(item: InboxItem): Child {
+  if (!item.integration_runs?.length) {
+    return h(
+      "section",
+      { className: "subpanel" },
+      h("span", { className: "section-label" }, "Integration activity"),
+      h("p", { className: "muted-copy" }, "No stub has been dispatched yet.")
+    );
+  }
 
   return h(
     "section",
-    { className: "metrics-grid" },
+    { className: "subpanel" },
+    h("span", { className: "section-label" }, "Integration activity"),
     h(
       "div",
-      { className: "kpi-grid" },
-      state.metrics.kpis.map((card) =>
+      { className: "stack" },
+      item.integration_runs.map((run) =>
         h(
           "article",
-          { className: classNames("kpi-card", `tone-${card.tone}`) },
-          h("span", { className: "kpi-label" }, card.label),
-          h("strong", { className: "kpi-value" }, String(card.value))
+          { className: "run-card" },
+          h("strong", null, `${INTEGRATION_LABELS[run.system] || run.system} • ${run.external_id}`),
+          h("p", null, stringifyPayload(run.payload)),
+          h("span", null, formatDate(run.created_at))
         )
       )
+    )
+  );
+}
+
+function renderAuditTrail(item: InboxItem): Child {
+  return h(
+    "section",
+    { className: "subpanel" },
+    h("span", { className: "section-label" }, "Audit trail"),
+    h(
+      "div",
+      { className: "stack" },
+      (item.audit_trail || []).map((event) =>
+        h(
+          "article",
+          { className: "audit-card" },
+          h(
+            "div",
+            { className: "audit-topline" },
+            h("strong", null, event.description),
+            h("span", null, formatDate(event.created_at))
+          ),
+          h("p", null, `${event.actor_name} • ${event.actor_type}`),
+          h("span", { className: "audit-meta" }, stringifyPayload(event.metadata))
+        )
+      )
+    )
+  );
+}
+
+function renderMetricsScreen(state: AppState): Child {
+  if (!state.metrics || !state.integrations || !state.reviewQueue) {
+    return h("section", { className: "panel detail-panel" }, emptyState("Loading metrics...", "The analytics workspace is still initializing."));
+  }
+
+  const totalCategoryCount = Math.max(state.metrics.category_counts.reduce((total, row) => total + row.count, 0), 1);
+  const totalConfidence = Math.max(state.metrics.confidence_bands.reduce((total, row) => total + row.count, 0), 1);
+  const totalIntegrations = Math.max(state.integrations.systems.reduce((total, system) => total + system.count, 0), 1);
+
+  return h(
+    "section",
+    { className: "screen-stack" },
+    h(
+      "div",
+      { className: "summary-grid" },
+      summaryCard("Approval rate", `${state.metrics.approval_rate}%`, "Share of reviewed items that were approved"),
+      summaryCard("Automation rate", `${state.metrics.automation_rate}%`, "Approved items that executed a stub"),
+      summaryCard("At-risk queue", String(state.metrics.review_queue.at_risk_count), "Requests close to or past SLA"),
+      summaryCard("Avg review time", `${state.metrics.average_review_hours}h`, "End-to-end human review cycle")
     ),
     h(
       Fragment,
       null,
-      renderBarPanel("Category mix", "How the queue is currently distributed.", state.metrics.category_counts, totalCategories),
-      renderBarPanel("Confidence bands", "Where the AI is decisive versus where human review matters most.", state.metrics.confidence_bands, totalConfidence),
-      renderBarPanel(
-        `Integration throughput · ${state.metrics.average_review_hours}h average review time`,
-        "Completed stub handoffs by system.",
-        state.integrations.systems.map((system) => ({ label: system.label, count: system.count })),
-        totalIntegrationRuns
-      ),
       h(
         "section",
-        { className: "surface-panel metrics-panel" },
+        { className: "panel metrics-panel" },
+        h("span", { className: "section-label" }, "KPI board"),
         h(
           "div",
-          { className: "panel-heading" },
-          h("span", { className: "section-kicker" }, "Recent review decisions"),
-          h("h3", null, "Latest human approvals and rejections")
-        ),
-        h(
-          "div",
-          { className: "list-stack" },
-          state.metrics.recent_reviews.map((review) =>
+          { className: "kpi-grid" },
+          state.metrics.kpis.map((kpi) =>
             h(
               "article",
-              { className: "activity-card" },
-              h(
-                "div",
-                { className: "activity-copy" },
-                h("strong", null, `${review.external_id} · ${review.subject}`),
-                h("span", null, `${review.reviewed_by} approved ${formatRelative(review.reviewed_at)}`)
-              ),
-              h(
-                "div",
-                { className: "activity-meta" },
-                statusBadge(review.status),
-                integrationBadge(review.selected_integration)
-              )
+              { className: classNames("kpi-card", `tone-${kpi.tone}`) },
+              h("span", { className: "kpi-label" }, kpi.label),
+              h("strong", { className: "kpi-value" }, String(kpi.value))
             )
           )
         )
       ),
       h(
-        "section",
-        { className: "surface-panel metrics-panel" },
+        "div",
+        { className: "metrics-columns" },
+        renderBarPanel("Category mix", "What the queue is being asked to do.", state.metrics.category_counts, totalCategoryCount),
+        renderBarPanel("Confidence bands", "Where the AI is confident versus where human review matters most.", state.metrics.confidence_bands, totalConfidence),
+        renderBarPanel(
+          "Stub throughput",
+          "Completed integration runs by system.",
+          state.integrations.systems.map((system) => ({ label: system.label, count: system.count })),
+          totalIntegrations
+        )
+      ),
+      h(
+        "div",
+        { className: "metrics-columns wide" },
         h(
-          "div",
-          { className: "panel-heading" },
-          h("span", { className: "section-kicker" }, "Integration stubs"),
-          h("h3", null, "Connected workflows")
-        ),
-        h(
-          "div",
-          { className: "integration-grid" },
-          state.integrations.systems.map((system) =>
-            h(
-              "article",
-              { className: "integration-card" },
-              h("div", { className: "integration-label" }, system.label),
-              h("strong", null, system.headline),
-              h("p", null, system.description),
+          "section",
+          { className: "panel metrics-panel" },
+          h("span", { className: "section-label" }, "Recent reviews"),
+          h(
+            "div",
+            { className: "stack" },
+            state.metrics.recent_reviews.map((review) =>
               h(
-                "div",
-                { className: "integration-foot" },
-                h("span", null, `${system.count} stub runs`),
-                h("span", null, system.last_run_at ? formatRelative(system.last_run_at) : "No runs yet")
+                "article",
+                { className: "activity-card" },
+                h(
+                  "div",
+                  { className: "activity-copy" },
+                  h("strong", null, `${review.external_id} • ${review.subject}`),
+                  h("span", null, `${review.reviewed_by} • ${formatRelative(review.reviewed_at)}`)
+                ),
+                h(
+                  "div",
+                  { className: "badge-row" },
+                  statusBadge(review.status),
+                  integrationBadge(review.selected_integration)
+                )
               )
             )
           )
         ),
         h(
-          "div",
-          { className: "list-stack recent-runs" },
-          state.integrations.recent_runs.map((run) =>
-            h(
-              "article",
-              { className: "run-card" },
-              h("strong", null, `${INTEGRATION_LABELS[run.system] || run.system} · ${run.external_id}`),
-              h("p", null, `${run.item_external_id} · ${run.subject}`),
-              h("span", null, formatDate(run.created_at))
+          "section",
+          { className: "panel metrics-panel" },
+          h("span", { className: "section-label" }, "Integration stubs"),
+          h(
+            "div",
+            { className: "integration-grid" },
+            state.integrations.systems.map((system) =>
+              h(
+                "article",
+                { className: "integration-card" },
+                h("div", { className: "integration-label" }, system.label),
+                h("strong", null, system.headline),
+                h("p", null, system.description),
+                h(
+                  "div",
+                  { className: "integration-foot" },
+                  h("span", null, `${system.count} runs`),
+                  h("span", null, system.last_run_at ? formatRelative(system.last_run_at) : "No runs yet")
+                )
+              )
+            )
+          ),
+          h(
+            "div",
+            { className: "stack" },
+            state.integrations.recent_runs.map((run) =>
+              h(
+                "article",
+                { className: "run-card" },
+                h("strong", null, `${INTEGRATION_LABELS[run.system] || run.system} • ${run.external_id}`),
+                h("p", null, `${run.item_external_id} • ${run.subject}`),
+                h("span", null, formatDate(run.created_at))
+              )
             )
           )
         )
@@ -690,34 +992,10 @@ function renderMetricsView(state: AppState): Child {
   );
 }
 
-function renderFooter(state: AppState): Child {
-  return h(
-    "footer",
-    { className: "footer-note" },
-    h(
-      "span",
-      null,
-      state.integrations
-        ? `Stub systems available: ${state.integrations.systems.map((system) => system.label).join(", ")}.`
-        : "Loading integration catalog..."
-    )
-  );
-}
-
-function renderBanner(banner: AppState["banner"]): Child {
-  if (!banner) {
-    return null;
-  }
-  return h("div", { className: classNames("banner", `tone-${banner.tone}`) }, banner.message);
-}
-
 function renderFilterRow(state: AppState, onFilterChange: (statusFilter: string) => void): Child {
-  const totalCount =
-    (state.metrics?.status_counts.awaiting_review || 0) +
-    (state.metrics?.status_counts.approved || 0) +
-    (state.metrics?.status_counts.rejected || 0);
+  const totalCount = state.items.length;
   const filters = [
-    { key: "all", label: "All", count: totalCount || state.items.length },
+    { key: "all", label: "All", count: totalCount },
     { key: "awaiting_review", label: "Awaiting review", count: state.metrics?.status_counts.awaiting_review || 0 },
     { key: "approved", label: "Approved", count: state.metrics?.status_counts.approved || 0 },
     { key: "rejected", label: "Rejected", count: state.metrics?.status_counts.rejected || 0 },
@@ -731,7 +1009,7 @@ function renderFilterRow(state: AppState, onFilterChange: (statusFilter: string)
         "button",
         {
           type: "button",
-          className: classNames("filter-chip", state.statusFilter === filter.key ? "is-active" : ""),
+          className: classNames("filter-chip", state.statusFilter === filter.key && "is-active"),
           onClick: () => onFilterChange(filter.key),
         },
         h("span", null, filter.label),
@@ -743,16 +1021,11 @@ function renderFilterRow(state: AppState, onFilterChange: (statusFilter: string)
 
 function renderInboxList(state: AppState, onSelectItem: (itemId: number) => void): Child {
   if (state.loading && !state.items.length) {
-    return h("div", { className: "empty-state" }, "Loading inbox...");
+    return emptyState("Loading inbox...", "Requests will appear here when the backend responds.");
   }
 
   if (!state.items.length) {
-    return h(
-      "div",
-      { className: "empty-state" },
-      h("strong", null, "No items match the current view."),
-      h("p", null, "Create a new request or clear the active filters.")
-    );
+    return emptyState("No matching items", "Clear the filters or create a new request.");
   }
 
   return h(
@@ -763,235 +1036,63 @@ function renderInboxList(state: AppState, onSelectItem: (itemId: number) => void
         "button",
         {
           type: "button",
-          className: classNames("request-card", state.selectedId === item.id ? "is-selected" : ""),
+          className: classNames("request-card", state.selectedId === item.id && "is-selected"),
           onClick: () => onSelectItem(item.id),
         },
         h(
           "div",
-          { className: "request-card-top" },
+          { className: "request-topline" },
           h("span", { className: "request-id" }, item.external_id),
           h(
             "div",
             { className: "badge-row" },
-            statusBadge(item.status),
-            priorityBadge(item.priority)
+            priorityBadge(item.priority),
+            statusBadge(item.status)
           )
         ),
         h("strong", null, item.subject),
         h("p", null, item.ai_summary),
         h(
           "div",
-          { className: "request-card-bottom" },
-          h("span", null, `${item.sender_name} · ${item.company}`),
+          { className: "request-meta" },
+          h("span", null, `${item.sender_name} • ${item.company}`),
           h("span", null, `${item.confidence_percent}% confidence`)
-        )
-      )
-    )
-  );
-}
-
-function renderDetail(state: AppState, onReviewClick: (decision: "approve" | "reject", event: Event) => void): Child {
-  if (state.detailLoading && !state.selectedItem) {
-    return h("div", { className: "empty-state detail-empty" }, "Loading request details...");
-  }
-
-  if (!state.selectedItem) {
-    return h(
-      "div",
-      { className: "empty-state detail-empty" },
-      h("strong", null, "Select an inbox item to review it."),
-      h("p", null, "The classification, audit trail, and approval controls appear here.")
-    );
-  }
-
-  const item = state.selectedItem;
-  const confidenceStyle = `width:${item.confidence_percent}%`;
-
-  return h(
-    "div",
-    { className: "detail-stack" },
-    h(
-      "div",
-      { className: "detail-header" },
-      h(
-        "div",
-        null,
-        h("span", { className: "section-kicker" }, `${item.external_id} · ${SOURCE_LABELS[item.source] || item.source}`),
-        h("h3", null, item.subject),
-        h("p", { className: "detail-copy" }, item.ai_summary)
-      ),
-      h("div", { className: "badge-row" }, statusBadge(item.status), priorityBadge(item.priority), integrationBadge(item.selected_integration))
-    ),
-    h(
-      "div",
-      { className: "detail-meta-grid" },
-      metaCell("Sender", `${item.sender_name} · ${item.sender_email}`),
-      metaCell("Company", item.company),
-      metaCell("Received", formatDate(item.received_at)),
-      metaCell("Category", item.category_label),
-      metaCell("Reviewed by", item.reviewed_by || "Pending"),
-      metaCell("Integration ref", item.integration_reference || "Not dispatched")
-    ),
-    h(
-      "div",
-      { className: "analysis-grid" },
-      h(
-        "section",
-        { className: "analysis-card" },
-        h("span", { className: "section-kicker" }, "AI classification"),
-        h("strong", null, item.category_label),
-        h("p", null, item.ai_rationale)
-      ),
-      h(
-        "section",
-        { className: "analysis-card" },
-        h("span", { className: "section-kicker" }, "Confidence score"),
-        h("strong", null, `${item.confidence_percent}% · ${item.confidence_label}`),
-        h("div", { className: "confidence-bar" }, h("span", { className: "confidence-fill", style: confidenceStyle })),
-        h("p", null, item.ai_recommended_action)
-      )
-    ),
-    h(
-      "section",
-      { className: "body-card" },
-      h("span", { className: "section-kicker" }, "Inbound message"),
-      h("p", null, item.body)
-    ),
-    item.status === "awaiting_review"
-      ? renderReviewForm(item, state.reviewing, onReviewClick)
-      : renderOutcomeCard(item),
-    renderIntegrationRuns(item),
-    renderAuditTrail(item)
-  );
-}
-
-function renderReviewForm(item: InboxItem, reviewing: boolean, onReviewClick: (decision: "approve" | "reject", event: Event) => void): Child {
-  return h(
-    "section",
-    { className: "review-card" },
-    h(
-      "div",
-      { className: "panel-heading" },
-      h("span", { className: "section-kicker" }, "Human review"),
-      h("h3", null, "Approve the AI recommendation")
-    ),
-    h(
-      "form",
-      { className: "review-form" },
-      renderField("Reviewer", h("input", { name: "reviewer_name", type: "text", value: "Casey Rivera", required: true })),
-      renderField(
-        "Integration target",
-        h(
-          "select",
-          { name: "integration_target", value: item.selected_integration },
-          h("option", { value: "jira" }, "Jira"),
-          h("option", { value: "hubspot" }, "HubSpot"),
-          h("option", { value: "google_calendar" }, "Google Calendar"),
-          h("option", { value: "manual_queue" }, "Human Queue")
-        )
-      ),
-      renderField(
-        "Review notes",
-        h("textarea", {
-          name: "review_notes",
-          rows: "4",
-          placeholder: "Explain the approval or rejection context for the audit trail.",
-        })
-      ),
-      h(
-        "div",
-        { className: "button-row" },
-        h(
-          "button",
-          {
-            type: "button",
-            className: "primary-button",
-            onClick: (event: Event) => onReviewClick("approve", event),
-            disabled: reviewing,
-          },
-          reviewing ? "Submitting..." : "Approve and run stub"
         ),
         h(
-          "button",
-          {
-            type: "button",
-            className: "secondary-button tone-warning",
-            onClick: (event: Event) => onReviewClick("reject", event),
-            disabled: reviewing,
-          },
-          "Reject"
+          "div",
+          { className: "badge-row" },
+          integrationBadge(item.selected_integration),
+          slaBadge(item.sla_status),
+          h("span", { className: "meta-chip subtle" }, item.workflow_stage)
         )
       )
     )
   );
 }
 
-function renderOutcomeCard(item: InboxItem): Child {
+function renderBarPanel(title: string, copy: string, rows: Array<{ label: string; count: number }>, total: number): Child {
   return h(
     "section",
-    { className: "review-card outcome-card" },
-    h("span", { className: "section-kicker" }, "Review outcome"),
+    { className: "panel metrics-panel" },
+    h("span", { className: "section-label" }, title),
+    h("p", { className: "muted-copy" }, copy),
     h(
       "div",
-      { className: "outcome-grid" },
-      metaCell("Decision", STATUS_LABELS[item.status]),
-      metaCell("Reviewer", item.reviewed_by || "Unknown"),
-      metaCell("Reviewed", item.reviewed_at ? formatDate(item.reviewed_at) : "Pending"),
-      metaCell("Target", INTEGRATION_LABELS[item.selected_integration] || item.selected_integration)
-    ),
-    item.review_notes ? h("p", { className: "outcome-notes" }, item.review_notes) : null
-  );
-}
-
-function renderIntegrationRuns(item: InboxItem): Child {
-  if (!item.integration_runs?.length) {
-    return h(
-      "section",
-      { className: "surface-subpanel" },
-      h("span", { className: "section-kicker" }, "Integration activity"),
-      h("p", { className: "empty-copy" }, "No external stub has been executed yet.")
-    );
-  }
-
-  return h(
-    "section",
-    { className: "surface-subpanel" },
-    h("span", { className: "section-kicker" }, "Integration activity"),
-    h(
-      "div",
-      { className: "list-stack" },
-      item.integration_runs.map((run) =>
+      { className: "stack" },
+      rows.map((row) =>
         h(
           "article",
-          { className: "run-card" },
-          h("strong", null, `${INTEGRATION_LABELS[run.system] || run.system} · ${run.external_id}`),
-          h("p", null, `Stub completed ${formatRelative(run.created_at)}.`),
-          h("span", null, stringifyPayload(run.payload))
-        )
-      )
-    )
-  );
-}
-
-function renderAuditTrail(item: InboxItem): Child {
-  return h(
-    "section",
-    { className: "surface-subpanel" },
-    h("span", { className: "section-kicker" }, "Audit trail"),
-    h(
-      "div",
-      { className: "timeline" },
-      (item.audit_trail || []).map((entry) =>
-        h(
-          "article",
-          { className: "timeline-item" },
-          h("span", { className: classNames("timeline-dot", `actor-${entry.actor_type}`) }),
+          { className: "bar-row" },
           h(
             "div",
-            { className: "timeline-copy" },
-            h("strong", null, entry.description),
-            h("p", null, `${entry.actor_name} · ${formatDate(entry.created_at)}`),
-            h("span", null, stringifyPayload(entry.metadata))
+            { className: "bar-label" },
+            h("strong", null, row.label),
+            h("span", null, String(row.count))
+          ),
+          h(
+            "div",
+            { className: "bar-track" },
+            h("span", { className: "bar-fill", style: `width:${Math.max((row.count / total) * 100, 6)}%` })
           )
         )
       )
@@ -999,103 +1100,94 @@ function renderAuditTrail(item: InboxItem): Child {
   );
 }
 
-function renderBarPanel(title: string, description: string, rows: CountRow[], total: number): Child {
+function renderFooter(state: AppState): Child {
   return h(
-    "section",
-    { className: "surface-panel metrics-panel" },
-    h(
-      "div",
-      { className: "panel-heading" },
-      h("span", { className: "section-kicker" }, title),
-      h("p", { className: "panel-copy" }, description)
-    ),
-    h(
-      "div",
-      { className: "bar-stack" },
-      rows.map((row) => {
-        const width = total ? Math.max(Math.round((row.count / total) * 100), row.count ? 8 : 0) : 0;
-        return h(
-          "div",
-          { className: "bar-row" },
-          h(
-            "div",
-            { className: "bar-label" },
-            h("span", null, row.label),
-            h("strong", null, String(row.count))
-          ),
-          h("div", { className: "bar-track" }, h("span", { className: "bar-fill", style: `width:${width}%` }))
-        );
-      })
-    )
+    "footer",
+    { className: "footer-note" },
+    state.integrations
+      ? `Connected stubs: ${state.integrations.systems.map((system) => system.label).join(", ")}.`
+      : "Loading integration catalog..."
   );
 }
 
 function renderField(label: string, control: Child): Child {
-  return h("label", { className: "field-stack" }, h("span", null, label), control);
+  return h(
+    "label",
+    { className: "field-stack" },
+    h("span", null, label),
+    control
+  );
+}
+
+function renderBanner(banner: BannerState | null): Child {
+  if (!banner) {
+    return null;
+  }
+  return h("div", { className: classNames("banner", `tone-${banner.tone}`) }, banner.message);
+}
+
+function summaryCard(label: string, value: string, copy: string): Child {
+  return h(
+    "article",
+    { className: "summary-card" },
+    h("span", { className: "summary-label" }, label),
+    h("strong", { className: "summary-value" }, value),
+    h("p", null, copy)
+  );
 }
 
 function metaCell(label: string, value: string): Child {
-  return h("div", { className: "meta-cell" }, h("span", null, label), h("strong", null, value));
+  return h(
+    "div",
+    { className: "meta-cell" },
+    h("span", null, label),
+    h("strong", null, value)
+  );
+}
+
+function emptyState(title: string, copy: string): Child {
+  return h(
+    "div",
+    { className: "empty-state" },
+    h("strong", null, title),
+    h("p", null, copy)
+  );
 }
 
 function statusBadge(status: string): Child {
-  return h("span", { className: classNames("badge", `status-${status}`) }, STATUS_LABELS[status] || status);
+  return badge(STATUS_LABELS[status] || status, `tone-status-${status}`);
 }
 
 function priorityBadge(priority: string): Child {
-  return h("span", { className: classNames("badge", `priority-${priority}`) }, PRIORITY_LABELS[priority] || priority);
+  return badge(PRIORITY_LABELS[priority] || priority, `tone-priority-${priority}`);
 }
 
-function integrationBadge(target: string): Child {
-  return h("span", { className: classNames("badge", "integration-badge") }, INTEGRATION_LABELS[target] || target);
+function integrationBadge(integration: string): Child {
+  return badge(INTEGRATION_LABELS[integration] || integration, "tone-neutral");
+}
+
+function slaBadge(status: string): Child {
+  return badge(
+    status.replace("_", " "),
+    status === "breached" ? "tone-danger" : status === "at_risk" ? "tone-warning" : "tone-success"
+  );
+}
+
+function badge(label: string, toneClass: string): Child {
+  return h("span", { className: classNames("badge", toneClass) }, label);
 }
 
 function resolveSelectedId(items: InboxItem[], preferredId: number | null): number | null {
   if (preferredId && items.some((item) => item.id === preferredId)) {
     return preferredId;
   }
-  return items.length ? items[0].id : null;
+  return items[0]?.id || null;
 }
 
-function formatDate(value: string): string {
-  return new Intl.DateTimeFormat(undefined, {
-    dateStyle: "medium",
-    timeStyle: "short",
-  }).format(new Date(value));
-}
-
-function formatRelative(value: string): string {
-  const then = new Date(value).getTime();
-  const now = Date.now();
-  const diffMinutes = Math.round((then - now) / 60000);
-  const absMinutes = Math.abs(diffMinutes);
-  const formatter = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
-
-  if (absMinutes < 60) {
-    return formatter.format(diffMinutes, "minute");
-  }
-  const diffHours = Math.round(diffMinutes / 60);
-  if (Math.abs(diffHours) < 24) {
-    return formatter.format(diffHours, "hour");
-  }
-  const diffDays = Math.round(diffHours / 24);
-  return formatter.format(diffDays, "day");
-}
-
-function stringifyPayload(payload: Record<string, unknown>): string {
-  return Object.entries(payload)
-    .slice(0, 3)
-    .map(([key, value]) => `${key}: ${String(value)}`)
-    .join(" · ");
-}
-
-function classNames(...values: Array<string | null | undefined | false>): string {
-  return values.filter(Boolean).join(" ");
-}
-
-const rootElement = document.querySelector("#app");
-if (!rootElement) {
+const root = document.getElementById("app");
+if (!root) {
   throw new Error("App root not found");
 }
 
-createRoot(rootElement).render(h(App, null));
+createRoot(root).render(h(App, null));
+

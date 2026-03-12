@@ -127,8 +127,8 @@ export interface IntegrationCatalog {
     system: string;
     external_id: string;
     status: string;
-    subject: string;
-    item_external_id: string;
+    subject: string | null;
+    item_external_id: string | null;
     created_at: string;
   }>;
 }
@@ -166,4 +166,3 @@ export interface InboxPayload {
 export interface ItemPayload {
   item: InboxItem;
 }
-

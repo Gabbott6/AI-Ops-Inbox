@@ -20,7 +20,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const payload = text ? safeParse(text) : null;
 
   if (!response.ok) {
-    throw new Error(payload?.error || `Request failed with status ${response.status}`);
+    throw new Error(payload?.detail || payload?.error || `Request failed with status ${response.status}`);
   }
 
   return payload as T;
@@ -29,7 +29,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 function safeParse(raw: string): any {
   try {
     return JSON.parse(raw);
-  } catch (error) {
+  } catch {
     return null;
   }
 }
@@ -78,4 +78,3 @@ export const api = {
     return request("/api/workflow");
   },
 };
-

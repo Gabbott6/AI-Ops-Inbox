@@ -47,6 +47,10 @@ export function formatRelative(value: string | null | undefined): string {
   return formatRelativeUnit(deltaDays, "day");
 }
 
+export function formatPercent(value: number): string {
+  return `${Math.round(value)}%`;
+}
+
 export function stringifyPayload(payload: Record<string, unknown>): string {
   return Object.entries(payload)
     .filter(([, value]) => value !== null && value !== undefined)
@@ -58,4 +62,3 @@ export function stringifyPayload(payload: Record<string, unknown>): string {
 function formatRelativeUnit(value: number, unit: Intl.RelativeTimeFormatUnit): string {
   return new Intl.RelativeTimeFormat("en", { numeric: "auto" }).format(value, unit);
 }
-

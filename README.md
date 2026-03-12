@@ -1,28 +1,30 @@
 # AI Ops Inbox
 
-AI Ops Inbox is a demo-ready operations console for triaging inbound requests, surfacing AI classification with confidence scores, collecting human approval, and dispatching the approved work into business-system stubs.
+AI Ops Inbox is a FastAPI + React + TypeScript demo for triaging inbound requests, scoring AI classifications, collecting human approval, and dispatching approved work into Jira, HubSpot, or Google Calendar stubs.
 
-## What is in this repo
+## Stack
 
-- FastAPI-shaped backend routes and app structure
-- React-shaped TypeScript frontend source with a local browser build step
-- SQLite demo persistence using a Postgres-style relational schema
-- Inbox view, dedicated review screen, metrics page, audit trail, polished seed data, and one end-to-end workflow
-- Stubbed Jira, HubSpot, and Google Calendar integrations
+- Backend: FastAPI, uvicorn, SQLAlchemy, SQLite
+- Frontend: Vite, React, TypeScript
+- Workflow: inbox queue, human review, audit trail, metrics, seeded end-to-end story
 
-## UI workflow
+## Install
 
-- `Inbox`: triage queue with SLA context, search, filters, and a selected-request snapshot
-- `Review`: AI packet, confidence score, human approval form, integration activity, and full audit trail
-- `Metrics`: KPI board, category/confidence mix, recent reviews, and integration throughput
+Backend:
 
-## Offline sandbox note
+```bash
+python3 -m pip install -r requirements.txt
+```
 
-This environment does not allow installing FastAPI, uvicorn, React, or a TypeScript toolchain from the network. To keep the requested architecture runnable, the repo includes narrow local compatibility layers that expose the same app shape and developer workflow without external downloads.
+Frontend:
 
-The Codex sandbox also does not allow binding a local socket, so automated verification uses the app's internal request dispatch path instead of a live HTTP listener.
+```bash
+npm --prefix frontend install
+```
 
 ## Run
+
+Build the frontend and start the FastAPI app:
 
 ```bash
 ./scripts/start.sh
@@ -30,8 +32,16 @@ The Codex sandbox also does not allow binding a local socket, so automated verif
 
 Then open `http://127.0.0.1:8000`.
 
+## Seed
+
+```bash
+python3 backend/server.py --seed-only
+```
+
 ## Test
 
 ```bash
-npm test
+python3 -m unittest discover -s tests
 ```
+
+The test suite uses FastAPI's `TestClient` when the backend dependencies are installed and skips cleanly when they are not present in the current interpreter.

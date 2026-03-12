@@ -113,8 +113,26 @@ class InboxWorkflowTest(unittest.TestCase):
         self.assertIn("items", payload)
         self.assertIn("metrics", payload)
         self.assertIn("integrations", payload)
+        self.assertIn("review_queue", payload)
+        self.assertIn("workflow_story", payload)
         system_labels = {system["label"] for system in payload["integrations"]["systems"]}
         self.assertEqual(system_labels, {"Jira", "HubSpot", "Google Calendar"})
+
+    def test_review_queue_endpoint_returns_sla_risk_summary(self) -> None:
+        payload = self.dispatch("GET", "/api/review-queue")["body"]
+        self.assertEqual(payload["pending_count"], 4)
+        self.assertGreaterEqual(payload["average_confidence_percent"], 0)
+        self.assertIsInstance(payload["next_items"], list)
+
+    def test_audit_and_integration_routes_expose_related_history(self) -> None:
+        approved = next(item for item in self.repository.list_items() if item["status"] == "approved")
+
+        audit = self.dispatch("GET", f"/api/inbox/{approved['id']}/audit")["body"]
+        integrations = self.dispatch("GET", f"/api/inbox/{approved['id']}/integrations")["body"]
+
+        self.assertTrue(any(event["event_type"] == "review_completed" for event in audit["events"]))
+        self.assertEqual(len(integrations["runs"]), 1)
+        self.assertEqual(integrations["runs"][0]["system"], approved["selected_integration"])
 
     def test_classifier_prioritizes_incident_signals_with_word_boundaries(self) -> None:
         classification = classify_message(

@@ -16,6 +16,7 @@ DATA_DIR = ROOT / "data"
 DB_PATH = DATA_DIR / "ai_ops_inbox.sqlite3"
 STATUS_ORDER = {"awaiting_review": 0, "approved": 1, "rejected": 2}
 PRIORITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+REVIEW_SLA_HOURS = {"critical": 1.0, "high": 4.0, "medium": 12.0, "low": 24.0}
 
 
 @dataclass(frozen=True)
@@ -283,7 +284,24 @@ class InboxRepository:
         item = serialize_item(row)
         item["audit_trail"] = [serialize_audit_event(event) for event in audit_rows]
         item["integration_runs"] = [serialize_integration_run(run) for run in integration_rows]
+        item["workflow_steps"] = build_workflow_steps(item)
         return item
+
+    def list_audit_events(self, item_id: int) -> list[dict[str, Any]]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM audit_events WHERE item_id = ? ORDER BY datetime(created_at) ASC, id ASC",
+                (item_id,),
+            ).fetchall()
+        return [serialize_audit_event(row) for row in rows]
+
+    def list_integration_runs(self, item_id: int) -> list[dict[str, Any]]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM integration_runs WHERE item_id = ? ORDER BY datetime(created_at) DESC, id DESC",
+                (item_id,),
+            ).fetchall()
+        return [serialize_integration_run(row) for row in rows]
 
     def create_item(self, payload: dict[str, Any], received_at: str | None = None) -> dict[str, Any]:
         sender_name = normalize_text(payload.get("sender_name"))
@@ -522,6 +540,8 @@ class InboxRepository:
             "metrics": self.metrics(),
             "integrations": self.integration_catalog(),
             "workflow": self.workflow_overview(),
+            "review_queue": self.review_queue(),
+            "workflow_story": self.workflow_story(),
         }
 
     def metrics(self) -> dict[str, Any]:
@@ -571,6 +591,10 @@ class InboxRepository:
         total_items = int(totals["total"] or 0)
         average_confidence = float(totals["average_confidence"] or 0.0)
         automation_total = sum(int(row["count"]) for row in integration_rows)
+        total_reviewed = int(totals["approved"] or 0) + int(totals["rejected"] or 0)
+        approval_rate = round((int(totals["approved"] or 0) / total_reviewed) * 100) if total_reviewed else 0
+        automation_rate = round((automation_total / int(totals["approved"] or 0)) * 100) if int(totals["approved"] or 0) else 0
+        review_queue = self.review_queue()
         return {
             "kpis": [
                 {"label": "Inbox volume", "value": total_items, "tone": "neutral"},
@@ -614,6 +638,13 @@ class InboxRepository:
                 }
                 for row in recent_rows
             ],
+            "approval_rate": approval_rate,
+            "automation_rate": automation_rate,
+            "review_queue": {
+                "at_risk_count": review_queue["at_risk_count"],
+                "oldest_wait_hours": review_queue["oldest_wait_hours"],
+                "average_confidence_percent": review_queue["average_confidence_percent"],
+            },
         }
 
     def integration_catalog(self) -> dict[str, Any]:
@@ -665,6 +696,7 @@ class InboxRepository:
         }
 
     def workflow_overview(self) -> dict[str, Any]:
+        spotlight = self.workflow_story()
         return {
             "title": "One workflow from intake to approval",
             "steps": [
@@ -673,6 +705,62 @@ class InboxRepository:
                 "Approve in the review panel to trigger the recommended integration stub.",
                 "Verify the audit trail and automation reference in the same record.",
             ],
+            "spotlight": spotlight,
+        }
+
+    def review_queue(self) -> dict[str, Any]:
+        pending = self.list_items(status="awaiting_review")
+        oldest_wait_hours = round(max((item["age_hours"] for item in pending), default=0.0), 1)
+        critical_count = sum(1 for item in pending if item["priority"] == "critical")
+        at_risk_count = sum(1 for item in pending if item["sla_status"] in {"at_risk", "breached"})
+        average_confidence_percent = round(
+            sum(item["confidence_percent"] for item in pending) / len(pending),
+            1,
+        ) if pending else 0.0
+        return {
+            "pending_count": len(pending),
+            "critical_count": critical_count,
+            "at_risk_count": at_risk_count,
+            "oldest_wait_hours": oldest_wait_hours,
+            "average_confidence_percent": average_confidence_percent,
+            "next_items": pending[:3],
+        }
+
+    def workflow_story(self) -> dict[str, Any]:
+        with self.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT id
+                FROM inbox_items
+                WHERE status = 'approved' AND integration_reference IS NOT NULL
+                ORDER BY datetime(reviewed_at) DESC, id DESC
+                LIMIT 1
+                """
+            ).fetchone()
+
+        if row is None:
+            return {
+                "title": "No completed workflow yet",
+                "item_external_id": None,
+                "subject": None,
+                "status": "pending",
+                "integration_reference": None,
+                "steps": [],
+            }
+
+        item = self.get_item(int(row["id"]))
+        if item is None:
+            raise RuntimeError("Failed to load workflow story item")
+
+        return {
+            "title": f"{item['external_id']} completed end-to-end",
+            "item_external_id": item["external_id"],
+            "subject": item["subject"],
+            "status": item["status"],
+            "integration_reference": item["integration_reference"],
+            "selected_integration": item["selected_integration"],
+            "reviewed_by": item["reviewed_by"],
+            "steps": item["workflow_steps"],
         }
 
     def _record_audit(
@@ -704,6 +792,16 @@ class InboxRepository:
 
 
 def serialize_item(row: sqlite3.Row) -> dict[str, Any]:
+    received_at = row["received_at"]
+    reviewed_at = row["reviewed_at"]
+    status = row["status"]
+    priority = row["priority"]
+    age_hours = round(elapsed_hours(received_at, reviewed_at if status != "awaiting_review" else None), 1)
+    review_turnaround_hours = round(elapsed_hours(received_at, reviewed_at), 1) if reviewed_at else None
+    sla_target_hours = REVIEW_SLA_HOURS.get(priority, 24.0)
+    sla_status = classify_sla(status, priority, received_at, reviewed_at)
+    sla_remaining_hours = None if reviewed_at else round(max(sla_target_hours - age_hours, 0.0), 1)
+
     return {
         "id": row["id"],
         "external_id": row["external_id"],
@@ -713,8 +811,8 @@ def serialize_item(row: sqlite3.Row) -> dict[str, Any]:
         "company": row["company"],
         "subject": row["subject"],
         "body": row["body"],
-        "status": row["status"],
-        "priority": row["priority"],
+        "status": status,
+        "priority": priority,
         "category": row["category"],
         "category_label": row["category_label"],
         "ai_summary": row["ai_summary"],
@@ -729,10 +827,18 @@ def serialize_item(row: sqlite3.Row) -> dict[str, Any]:
         "integration_reference": row["integration_reference"],
         "reviewed_by": row["reviewed_by"],
         "review_notes": row["review_notes"],
-        "received_at": row["received_at"],
-        "reviewed_at": row["reviewed_at"],
+        "received_at": received_at,
+        "reviewed_at": reviewed_at,
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
+        "age_hours": age_hours,
+        "review_turnaround_hours": review_turnaround_hours,
+        "sla_target_hours": sla_target_hours,
+        "sla_remaining_hours": sla_remaining_hours,
+        "sla_status": sla_status,
+        "status_label": status.replace("_", " ").title(),
+        "priority_label": priority.title(),
+        "workflow_stage": workflow_stage_for(status, row["integration_reference"], reviewed_at),
     }
 
 
@@ -808,3 +914,47 @@ def offset_iso(timestamp: str, minutes: int = 0, hours: int = 0) -> str:
     parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
     adjusted = parsed + timedelta(hours=hours, minutes=minutes)
     return adjusted.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def elapsed_hours(started_at: str, ended_at: str | None = None) -> float:
+    start = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
+    end = datetime.fromisoformat((ended_at or utc_now()).replace("Z", "+00:00"))
+    return max((end - start).total_seconds() / 3600, 0.0)
+
+
+def classify_sla(status: str, priority: str, received_at: str, reviewed_at: str | None) -> str:
+    target_hours = REVIEW_SLA_HOURS.get(priority, 24.0)
+    elapsed = elapsed_hours(received_at, reviewed_at if status != "awaiting_review" else None)
+
+    if status != "awaiting_review":
+        return "met" if elapsed <= target_hours else "breached"
+    if elapsed >= target_hours:
+        return "breached"
+    if elapsed >= (target_hours * 0.75):
+        return "at_risk"
+    return "on_track"
+
+
+def workflow_stage_for(status: str, integration_reference: str | None, reviewed_at: str | None) -> str:
+    if status == "awaiting_review":
+        return "Awaiting human review"
+    if status == "rejected":
+        return "Closed without automation"
+    if status == "approved" and integration_reference:
+        return "Approved and dispatched"
+    if status == "approved" and reviewed_at:
+        return "Approved for manual follow-up"
+    return "Queued"
+
+
+def build_workflow_steps(item: dict[str, Any]) -> list[dict[str, Any]]:
+    audit_events = item.get("audit_trail") or []
+    return [
+        {
+            "title": event["description"],
+            "timestamp": event["created_at"],
+            "actor": event["actor_name"],
+            "actor_type": event["actor_type"],
+        }
+        for event in audit_events
+    ]

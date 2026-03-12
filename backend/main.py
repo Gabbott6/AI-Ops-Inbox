@@ -19,6 +19,12 @@ def create_app(db_path: Path = DB_PATH) -> FastAPI:
     repository.initialize()
     app = FastAPI(title="AI Ops Inbox")
 
+    def parse_object_body(request: Request) -> dict[str, object]:
+        payload = request.json()
+        if not isinstance(payload, dict):
+            raise HTTPException(HTTPStatus.BAD_REQUEST.value, "JSON body must be an object")
+        return payload
+
     @app.get("/api/health")
     def health() -> dict[str, object]:
         return {"status": "ok", "service": "ai-ops-inbox", "database": str(db_path)}
@@ -28,6 +34,22 @@ def create_app(db_path: Path = DB_PATH) -> FastAPI:
         status = request.query_params.get("status")
         search = request.query_params.get("search")
         return repository.dashboard(status=status, search=search)
+
+    @app.get("/api/metrics")
+    def metrics() -> dict[str, object]:
+        return repository.metrics()
+
+    @app.get("/api/integrations")
+    def integrations() -> dict[str, object]:
+        return repository.integration_catalog()
+
+    @app.get("/api/review-queue")
+    def review_queue() -> dict[str, object]:
+        return repository.review_queue()
+
+    @app.get("/api/workflow")
+    def workflow() -> dict[str, object]:
+        return repository.workflow_overview()
 
     @app.get("/api/inbox")
     def list_inbox(request: Request) -> dict[str, object]:
@@ -42,11 +64,23 @@ def create_app(db_path: Path = DB_PATH) -> FastAPI:
             raise HTTPException(HTTPStatus.NOT_FOUND.value, "Inbox item not found")
         return {"item": item}
 
+    @app.get("/api/inbox/{item_id}/audit")
+    def item_audit(item_id: int) -> dict[str, object]:
+        item = repository.get_item(item_id)
+        if item is None:
+            raise HTTPException(HTTPStatus.NOT_FOUND.value, "Inbox item not found")
+        return {"events": repository.list_audit_events(item_id)}
+
+    @app.get("/api/inbox/{item_id}/integrations")
+    def item_integrations(item_id: int) -> dict[str, object]:
+        item = repository.get_item(item_id)
+        if item is None:
+            raise HTTPException(HTTPStatus.NOT_FOUND.value, "Inbox item not found")
+        return {"runs": repository.list_integration_runs(item_id)}
+
     @app.post("/api/inbox")
     def create_inbox_item(request: Request) -> JSONResponse:
-        payload = request.json()
-        if not isinstance(payload, dict):
-            raise HTTPException(HTTPStatus.BAD_REQUEST.value, "JSON body must be an object")
+        payload = parse_object_body(request)
         try:
             item = repository.create_item(payload)
         except ValueError as error:
@@ -55,9 +89,7 @@ def create_app(db_path: Path = DB_PATH) -> FastAPI:
 
     @app.post("/api/inbox/{item_id}/review")
     def review_inbox_item(item_id: int, request: Request) -> dict[str, object]:
-        payload = request.json()
-        if not isinstance(payload, dict):
-            raise HTTPException(HTTPStatus.BAD_REQUEST.value, "JSON body must be an object")
+        payload = parse_object_body(request)
         try:
             item = repository.review_item(item_id, payload)
         except ValueError as error:

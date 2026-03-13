@@ -4,3 +4,7 @@ data/
 frontend/dist/
 frontend/node_modules/
 tmp/
+.venv/
+node_modules/
+*.sqlite3
+__pycache__/

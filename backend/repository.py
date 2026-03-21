@@ -899,6 +899,11 @@ def offset_iso(timestamp: str, minutes: int = 0, hours: int = 0) -> str:
 
 def elapsed_hours(started_at: datetime, ended_at: datetime | None = None) -> float:
     end = ended_at or utc_now()
+    # Normalize both to UTC-aware to avoid naive/aware mismatch
+    if started_at.tzinfo is None:
+        started_at = started_at.replace(tzinfo=timezone.utc)
+    if end.tzinfo is None:
+        end = end.replace(tzinfo=timezone.utc)
     return max((end - started_at).total_seconds() / 3600, 0.0)
 
 
